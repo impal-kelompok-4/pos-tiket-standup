@@ -115,7 +115,25 @@ try {
     }
   }
   await conn.query('UPDATE TIKET SET total_kuota = sisa_kuota WHERE total_kuota = 0');
-  console.log('EVENT_CONFIG (id=1: Ceritane Ruwet.) & kolom multi-event berhasil disiapkan.');
+
+  // 1c. Bersihkan transaksi dummy agar Laporan Penjualan & Tiket Terjual mulai dari 0 (konsisten),
+  //     dan samakan kategori tiket Ceritane Ruwet. (id=1) dengan 3 tier default: Regular, VIP, VVIP.
+  await conn.query(`
+    SET FOREIGN_KEY_CHECKS = 0;
+    TRUNCATE TABLE GATE_SCAN_LOG;
+    TRUNCATE TABLE TIKET_ITEM;
+    TRUNCATE TABLE TRANSAKSI_DETAIL;
+    TRUNCATE TABLE TRANSAKSI;
+    TRUNCATE TABLE TIKET;
+    SET FOREIGN_KEY_CHECKS = 1;
+  `);
+  await conn.query(`
+    INSERT INTO TIKET (id, event_id, tier, harga, total_kuota, sisa_kuota) VALUES
+      (1, 1, 'Regular', 75000, 120, 120),
+      (2, 1, 'VIP', 150000, 25, 25),
+      (3, 1, 'VVIP', 250000, 10, 10)
+  `);
+  console.log('EVENT_CONFIG (id=1: Ceritane Ruwet.), 3 tier default (Regular/VIP/VVIP), & transaksi bersih siap.');
 
   // 2. Pastikan seluruh password di PENGGUNA terenkripsi bcrypt (cost 10)
   const BCRYPT_REGEX = /^\$2[aby]\$\d{2}\$/;
