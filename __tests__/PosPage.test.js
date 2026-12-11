@@ -1,257 +1,449 @@
-/**
- * ============================================================================
- * MODUL          : PosPage.test.js
- * REFERENSI      : DPPL-01 Bab 2.3 POS-01 / SKPL KF-01, KF-02, KF-10, KF-11
- * PENGEMBANG     : Ryan Akeyla Novianto Widodo - 103112400081 (Testing QA Lead)
- * DESKRIPSI      : Pengujian unit dan render antarmuka Kasir PoS Desktop 3 Kolom
- *                  (Katalog Tiket & Add-on, Keranjang Belanja, Input Promo Code,
- *                  Tombol Pembayaran CASH/QRIS, dan Kalkulasi Kembalian Otomatis).
- * ============================================================================
- */
-
 import '@testing-library/jest-dom';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import PosPage from '@/app/pos/page';
 
-describe('PosPage Component - Kasir PoS Desktop 3 Kolom', () => {
-  const mockTickets = [
-    { id: 1, tier: 'Early Bird', harga: 50000, sisa_kuota: 0 },
-    { id: 2, tier: 'Batch 1', harga: 75000, sisa_kuota: 120 },
-    { id: 3, tier: 'Batch 2', harga: 100000, sisa_kuota: 80 },
-    { id: 4, tier: 'VIP', harga: 150000, sisa_kuota: 25 },
-  ];
+const MOCK_EVENTS = [
+  {
+    id: 1,
+    namaAcara: 'Ceritane Ruwet. - Purwokerto Tour',
+    tanggalAcara: '05/04/2027',
+    jamMulai: '19.00',
+    lokasi: 'Purwokerto',
+    isEventActive: true,
+  },
+  {
+    id: 2,
+    namaAcara: 'DPR MERAKYAT',
+    tanggalAcara: '12/04/2027',
+    jamMulai: '20.00',
+    lokasi: 'Jakarta',
+    isEventActive: true,
+  },
+];
 
-  const mockAddons = [
-    { id: 1, nama_item: 'Paket Snack (Popcorn + Cola)', harga: 15000, stok: 100 },
-    { id: 2, nama_item: 'Popcorn Caramel Large', harga: 20000, stok: 75 },
-    { id: 3, nama_item: 'Official Stiker Pack Stand-Up', harga: 12000, stok: 50 },
-  ];
+const MOCK_TICKETS_E1 = [
+  { id: 1, tier: 'Regular', harga: 75000, total_kuota: 120, sisa_kuota: 120 },
+  { id: 2, tier: 'VIP', harga: 150000, total_kuota: 25, sisa_kuota: 25 },
+  { id: 3, tier: 'VVIP', harga: 250000, total_kuota: 10, sisa_kuota: 0 },
+  { id: 4, tier: 'Early Access', harga: 0, total_kuota: 0, sisa_kuota: 0 },
+];
 
+const MOCK_ADDONS_E1 = [
+  { id: 1, nama_item: 'Paket Snack (Popcorn + Cola)', harga: 15000, stok: 100 },
+  { id: 2, nama_item: 'Official Stiker Pack Stand-Up', harga: 12000, stok: 50 },
+  { id: 3, nama_item: 'Produk Template Kosong', harga: 0, stok: 0 },
+];
+
+function jsonRes(body, status = 200) {
+  return Promise.resolve({
+    ok: status >= 200 && status < 300,
+    status,
+    json: () => Promise.resolve(body),
+  });
+}
+
+function mockPosFetch({
+  onPostTransaction,
+  onGetTransaction,
+  onPostWebhook,
+  onPostCancel,
+} = {}) {
+  global.fetch = jest.fn((url, opts) => {
+    const urlStr = String(url);
+    const method = String(opts?.method || 'GET').toUpperCase();
+
+    if (urlStr.startsWith('/api/event')) {
+      return jsonRes({ success: true, events: MOCK_EVENTS, data: MOCK_EVENTS[0] });
+    }
+    if (urlStr.startsWith('/api/auth/me')) {
+      return jsonRes({ success: true, data: { id: 2, username: 'kasir_pos01', role: 'kasir' } });
+    }
+    if (urlStr.startsWith('/api/tickets')) {
+      return jsonRes({ success: true, data: MOCK_TICKETS_E1 });
+    }
+    if (urlStr.startsWith('/api/addons')) {
+      return jsonRes({ success: true, data: MOCK_ADDONS_E1 });
+    }
+    if (urlStr.includes('/api/promos/validate')) {
+      return jsonRes({
+        success: true,
+        valid: true,
+        discount: 10000,
+        promo: { kode_promo: 'KETAWA10', nominal_potongan: 10000 },
+      });
+    }
+    if (urlStr.startsWith('/api/transactions') && method === 'GET') {
+      if (onGetTransaction) return onGetTransaction(urlStr);
+      return jsonRes({ success: true, data: null });
+    }
+    if (urlStr.startsWith('/api/transactions') && method === 'POST') {
+      if (onPostTransaction) return onPostTransaction(JSON.parse(opts.body));
+      return jsonRes(
+        {
+          success: true,
+          data: {
+            noInvoice: 'TRX-POS-20261210-001',
+            subtotal: 75000,
+            discount: 10000,
+            promoCode: 'KETAWA10',
+            cashAmount: 100000,
+            totalBayar: 65000,
+            change: 35000,
+            tickets: [
+              { kode_tiket: 'TKT-AAA11111', qr_code_hash: 'QRHASH-1', tierId: 1, tierName: 'Regular' },
+            ],
+          },
+        },
+        201
+      );
+    }
+    if (urlStr.startsWith('/api/payments/cancel') && method === 'POST') {
+      if (onPostCancel) return onPostCancel(JSON.parse(opts.body));
+      if (onPostWebhook) return onPostWebhook({ ...JSON.parse(opts.body), status: 'EXPIRED' });
+      return jsonRes({ success: true, data: { status: 'EXPIRED', restored: true } });
+    }
+    if (urlStr.startsWith('/api/payments/webhook') && method === 'POST') {
+      if (onPostWebhook) return onPostWebhook(JSON.parse(opts.body));
+      return jsonRes({ success: true, data: { status: 'PAID', tickets: [] } });
+    }
+    return jsonRes({ success: true, data: [] });
+  });
+}
+
+async function selectPosEvent(id = '1') {
+  const select = await screen.findByLabelText(/Acara yang berlangsung/i);
+  await waitFor(() => expect(within(select).getAllByRole('option').length).toBeGreaterThan(1));
+  fireEvent.change(select, { target: { value: id } });
+}
+
+describe('PosPage Component - Kasir PoS Multi-Acara, Cetak Multi-Halaman & QRIS', () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    global.fetch = jest.fn((url) => {
-      const urlStr = String(url);
-
-      if (urlStr.includes('/api/tickets')) {
-        return Promise.resolve({
-          ok: true,
-          status: 200,
-          json: () => Promise.resolve({ success: true, data: mockTickets }),
-        });
-      }
-
-      if (urlStr.includes('/api/addons')) {
-        return Promise.resolve({
-          ok: true,
-          status: 200,
-          json: () => Promise.resolve({ success: true, data: mockAddons }),
-        });
-      }
-
-      if (urlStr.includes('/api/promos/validate')) {
-        return Promise.resolve({
-          ok: true,
-          status: 200,
-          json: () =>
-            Promise.resolve({
-              success: true,
-              valid: true,
-              discount: 10000,
-              promo: {
-                kode_promo: 'KETAWA10',
-                nominal_potongan: 10000,
-              },
-            }),
-        });
-      }
-
-      if (urlStr.includes('/api/transactions')) {
-        return Promise.resolve({
-          ok: true,
-          status: 201,
-          json: () =>
-            Promise.resolve({
-              success: true,
-              data: {
-                noInvoice: 'TRX-POS-20261024-001',
-                totalBayar: 65000,
-                change: 35000,
-                tickets: [{ ticketCode: 'TKT-BATCH1-001' }],
-              },
-            }),
-        });
-      }
-
-      return Promise.resolve({
-        ok: true,
-        status: 200,
-        json: () => Promise.resolve({ success: true, data: [] }),
-      });
-    });
+    sessionStorage.clear();
   });
 
   afterEach(() => {
     jest.restoreAllMocks();
   });
 
-  it('harus merender layout 3 kolom PoS (Katalog, Keranjang, dan Pembayaran) secara lengkap', async () => {
+  it('mewajibkan kasir memilih acara terlebih dahulu dan menampilkan identitas kasir serta Log out', async () => {
+    mockPosFetch();
     render(<PosPage />);
 
-    // Periksa judul dan badge kasir sesuai mockup Transaksi kasir
-    expect(screen.getByRole('heading', { level: 1, name: /Transaksi kasir/i })).toBeInTheDocument();
-    expect(screen.getByText(/Printer terhubung/i)).toBeInTheDocument();
-    expect(screen.getByText(/Terminal PoS 01/i)).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { level: 1, name: /Transaksi Kasir/i })
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Log out/i })).toBeInTheDocument();
+    expect(await screen.findByText('kasir_pos01')).toBeInTheDocument();
 
-    // Periksa keberadaan 3 section kolom utama
-    expect(screen.getByRole('region', { name: /Katalog Produk/i })).toBeInTheDocument();
-    expect(screen.getByRole('region', { name: /Keranjang Belanja/i })).toBeInTheDocument();
-    expect(screen.getByRole('region', { name: /Panel Pembayaran/i })).toBeInTheDocument();
+    expect(
+      screen.getByText(/Pilih acara terlebih dahulu untuk menampilkan tiket dan add-on/i)
+    ).toBeInTheDocument();
+    expect(screen.getByPlaceholderText(/Cari tiket atau add-on/i)).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Bayar Transaksi/i })).toBeDisabled();
 
-    // Tunggu data katalog dimuat dari API
+    await selectPosEvent('1');
+
     await waitFor(() => {
-      expect(screen.getByText('Tiket Batch 1')).toBeInTheDocument();
+      expect(screen.getByText('Tiket Regular')).toBeInTheDocument();
       expect(screen.getByText('Tiket VIP')).toBeInTheDocument();
       expect(screen.getByText('Paket Snack (Popcorn + Cola)')).toBeInTheDocument();
     });
 
-    // Periksa status habis untuk Early Bird
-    expect(screen.getByText('Tiket Early Bird')).toBeInTheDocument();
-    expect(screen.getByText(/Sold Out/i)).toBeInTheDocument();
+    // Tiket habis tampil Sold Out, tiket default 0 tampil Belum Tersedia, add-on default 0 disembunyikan
+    expect(screen.getByText('Tiket VVIP')).toBeInTheDocument();
+    expect(screen.getByText(/^Sold Out$/i)).toBeInTheDocument();
+    expect(screen.getByText('Tiket Early Access')).toBeInTheDocument();
+    expect(screen.getByText(/^Belum Tersedia$/i)).toBeInTheDocument();
+    expect(screen.queryByText('Produk Template Kosong')).not.toBeInTheDocument();
   });
 
-  it('harus mendukung filter katalog (Semua, Tiket, Add-on) dan input pencarian', async () => {
+  it('mendukung filter katalog (Semua, Tiket, Add-on), pencarian, dan reset keranjang saat ganti acara', async () => {
+    mockPosFetch();
     render(<PosPage />);
+    await selectPosEvent('1');
 
     await waitFor(() => {
-      expect(screen.getByText('Tiket Batch 1')).toBeInTheDocument();
+      expect(screen.getByText('Tiket Regular')).toBeInTheDocument();
     });
+
+    const catalogSection = screen.getByRole('region', { name: /Katalog Produk/i });
+    const addButtons = within(catalogSection).getAllByRole('button', { name: /Add/i });
+    fireEvent.click(addButtons[0]);
+    expect(screen.getByText('1 item terpilih')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('tab', { name: /^Tiket$/i }));
+    expect(within(catalogSection).queryByText('Paket Snack (Popcorn + Cola)')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('tab', { name: /^Add-on$/i }));
+    expect(within(catalogSection).queryByText('Tiket Regular')).not.toBeInTheDocument();
+    expect(within(catalogSection).getByText('Paket Snack (Popcorn + Cola)')).toBeInTheDocument();
 
     const searchInput = screen.getByPlaceholderText(/Cari tiket atau add-on\.\.\. \[F2\]/i);
-    expect(searchInput).toBeInTheDocument();
-
-    // Filter ke tab Tiket
-    const ticketTabBtn = screen.getByRole('button', { name: /^Tiket$/i });
-    fireEvent.click(ticketTabBtn);
-
-    expect(screen.getByText('Tiket Batch 1')).toBeInTheDocument();
-    expect(screen.queryByText('Paket Snack (Popcorn + Cola)')).not.toBeInTheDocument();
-
-    // Filter ke tab Add-on
-    const addonTabBtn = screen.getByRole('button', { name: /^Add-on$/i });
-    fireEvent.click(addonTabBtn);
-
-    expect(screen.queryByText('Tiket Batch 1')).not.toBeInTheDocument();
-    expect(screen.getByText('Paket Snack (Popcorn + Cola)')).toBeInTheDocument();
-
-    // Uji pencarian teks
     fireEvent.change(searchInput, { target: { value: 'Stiker' } });
     expect(screen.getByText('Official Stiker Pack Stand-Up')).toBeInTheDocument();
-    expect(screen.queryByText('Paket Snack (Popcorn + Cola)')).not.toBeInTheDocument();
+
+    // Ganti acara harus mereset keranjang
+    await selectPosEvent('2');
+    expect(screen.getByText('0 item terpilih')).toBeInTheDocument();
   });
 
-  it('harus dapat menambahkan produk ke keranjang belanja dan memperbarui kuantitas', async () => {
-    render(<PosPage />);
-
-    await waitFor(() => {
-      expect(screen.getByText('Tiket Batch 1')).toBeInTheDocument();
+  it('mengirim eventId saat validasi promo & checkout tunai, serta mencetak multi-halaman untuk > 1 tiket', async () => {
+    const printSpy = jest.spyOn(window, 'print').mockImplementation(() => {});
+    mockPosFetch({
+      onPostTransaction: () =>
+        jsonRes(
+          {
+            success: true,
+            data: {
+              noInvoice: 'TRX-POS-MULTI-01',
+              subtotal: 315000,
+              discount: 10000,
+              promoCode: 'KETAWA10',
+              cashAmount: 350000,
+              totalBayar: 305000,
+              change: 45000,
+              tickets: [
+                { kode_tiket: 'TKT-REG-0001', qr_code_hash: 'QR-1', tierId: 1, tierName: 'Regular' },
+                { kode_tiket: 'TKT-REG-0002', qr_code_hash: 'QR-2', tierId: 1, tierName: 'Regular' },
+                { kode_tiket: 'TKT-VIP-0003', qr_code_hash: 'QR-3', tierId: 2, tierName: 'VIP' },
+              ],
+            },
+          },
+          201
+        ),
     });
 
-    // Keranjang awal kosong
-    expect(screen.getByText(/Keranjang masih kosong/i)).toBeInTheDocument();
+    render(<PosPage />);
+    await selectPosEvent('1');
+    await waitFor(() => expect(screen.getByText('Tiket Regular')).toBeInTheDocument());
 
-    // Tambahkan tiket Batch 1 ke keranjang
-    const addBatch1Buttons = screen.getAllByRole('button', { name: /\+ Tambah/i });
-    fireEvent.click(addBatch1Buttons[0]);
+    // Tambah 2 Regular, 1 VIP, 1 Paket Snack
+    const addButtons = screen.getAllByRole('button', { name: /Add/i });
+    fireEvent.click(addButtons[0]); // Regular (1)
+    fireEvent.click(screen.getAllByRole('button', { name: /Tambah 1 Tiket Regular/i })[0]); // Regular (2)
+    fireEvent.click(screen.getAllByRole('button', { name: /Add/i })[0]); // VIP (1)
+    fireEvent.click(screen.getAllByRole('button', { name: /Add/i })[0]); // Paket Snack (1)
 
-    // Keranjang sekarang memiliki item Tiket Batch 1
-    const cartSection = screen.getByRole('region', { name: /Keranjang Belanja/i });
-    expect(cartSection).toHaveTextContent('Tiket Batch 1');
-    expect(cartSection).toHaveTextContent('1 item terpilih');
+    fireEvent.change(screen.getByPlaceholderText(/Contoh: KETAWA10/i), {
+      target: { value: 'KETAWA10' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Terapkan/i }));
 
-    // Tambah kuantitas via tombol stepper (+) di keranjang
-    const increaseBtn = screen.getByRole('button', { name: /Tambah 1/i });
-    fireEvent.click(increaseBtn);
+    await waitFor(() => {
+      expect(screen.getByText(/Potongan Rp 10\.000/i)).toBeInTheDocument();
+    });
 
-    expect(cartSection).toHaveTextContent('2 item terpilih');
+    const promoCall = global.fetch.mock.calls.find(([u]) =>
+      String(u).includes('/api/promos/validate')
+    );
+    expect(JSON.parse(promoCall[1].body)).toEqual({
+      kode: 'KETAWA10',
+      subtotal: 315000,
+      eventId: 1,
+    });
+
+    fireEvent.change(screen.getByPlaceholderText(/Contoh: 100000/i), {
+      target: { value: '350000' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Bayar Transaksi/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('heading', { level: 2, name: /Pembayaran Berhasil/i })
+      ).toBeInTheDocument();
+    });
+
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByText('TRX-POS-MULTI-01')).toBeInTheDocument();
+    expect(within(dialog).getByText(/1 Struk \+ 3 Tiket \(4 halaman\)/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Rp 45\.000/i)).toBeInTheDocument();
+
+    // Verifikasi dokumen cetak multi-halaman (1 halaman struk + 3 halaman tiket terpisah)
+    expect(screen.getByTestId('pos-print-receipt-page')).toBeInTheDocument();
+    const ticketPages = screen.getAllByTestId('pos-print-ticket-page');
+    expect(ticketPages).toHaveLength(3);
+    expect(within(ticketPages[0]).getByText('Tiket 1 dari 3')).toBeInTheDocument();
+    expect(within(ticketPages[0]).getByText('TKT-REG-0001')).toBeInTheDocument();
+    expect(within(ticketPages[0]).getByRole('img', { name: /QR Code tiket TKT-REG-0001/i })).toBeInTheDocument();
+    expect(within(ticketPages[2]).getByText('Tiket 3 dari 3')).toBeInTheDocument();
+    expect(within(ticketPages[2]).getByText('TKT-VIP-0003')).toBeInTheDocument();
+    expect(within(ticketPages[2]).getByText(/Kategori: VIP/i)).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: /Cetak Struk/i }));
+    expect(printSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('harus dapat memvalidasi kode voucher promo dan menampilkan diskon', async () => {
+  it('menjalankan alur QRIS PENDING -> Konfirmasi Pembayaran Diterima -> Pembayaran Berhasil & Cetak Tiket', async () => {
+    mockPosFetch({
+      onPostTransaction: () =>
+        jsonRes(
+          {
+            success: true,
+            data: {
+              noInvoice: 'TRX-QRIS-999',
+              totalBayar: 150000,
+              status: 'PENDING',
+              payment: {
+                qrString: '000201010212QRIS-TEST-999',
+                status: 'PENDING',
+              },
+            },
+          },
+          201
+        ),
+      onPostWebhook: (body) => {
+        if (body.status === 'PAID') {
+          return jsonRes({
+            success: true,
+            data: {
+              status: 'PAID',
+              noInvoice: 'TRX-QRIS-999',
+              tickets: [
+                { kode_tiket: 'TKT-QRIS-01', qr_code_hash: 'QRH-1', tierId: 1 },
+                { kode_tiket: 'TKT-QRIS-02', qr_code_hash: 'QRH-2', tierId: 1 },
+              ],
+            },
+          });
+        }
+        return jsonRes({ success: true, data: { status: 'EXPIRED' } });
+      },
+    });
+
     render(<PosPage />);
+    await selectPosEvent('1');
+    await waitFor(() => expect(screen.getByText('Tiket Regular')).toBeInTheDocument());
+
+    // Tambah 2 Tiket Regular
+    fireEvent.click(screen.getAllByRole('button', { name: /Add/i })[0]);
+    fireEvent.click(screen.getAllByRole('button', { name: /Tambah 1 Tiket Regular/i })[0]);
+
+    // Pindah ke QRIS
+    fireEvent.click(screen.getByRole('button', { name: /^QRIS$/i }));
+    expect(screen.getByText(/QRIS Kasir Dinamis/i)).toBeInTheDocument();
+
+    const createQrisBtn = screen.getByRole('button', { name: /Buat Tagihan QRIS/i });
+    fireEvent.click(createQrisBtn);
+
+    // Muncul modal Menunggu Pembayaran QRIS (bukan langsung sukses!)
+    await waitFor(() => {
+      expect(
+        screen.getByRole('heading', { level: 2, name: /Menunggu Pembayaran QRIS/i })
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByRole('img', { name: /QRIS pembayaran TRX-QRIS-999/i })).toBeInTheDocument();
+
+    // Konfirmasi pembayaran diterima
+    fireEvent.click(screen.getByRole('button', { name: /Konfirmasi Pembayaran Diterima/i }));
 
     await waitFor(() => {
-      expect(screen.getByText('Tiket Batch 1')).toBeInTheDocument();
+      expect(
+        screen.getByRole('heading', { level: 2, name: /Pembayaran Berhasil/i })
+      ).toBeInTheDocument();
     });
 
-    // Tambahkan Batch 1 ke keranjang (harga 75.000)
-    const addButtons = screen.getAllByRole('button', { name: /\+ Tambah/i });
-    fireEvent.click(addButtons[0]);
-
-    const promoInput = screen.getByPlaceholderText(/Contoh: KETAWA10/i);
-    const applyPromoBtn = screen.getByRole('button', { name: /Terapkan/i });
-
-    // Masukkan kode voucher promo
-    fireEvent.change(promoInput, { target: { value: 'KETAWA10' } });
-    fireEvent.click(applyPromoBtn);
-
-    // Tunggu validasi promo sukses
-    await waitFor(() => {
-      expect(screen.getByText(/Potongan.*10\.000/i)).toBeInTheDocument();
-    });
-
-    // Total tagihan berkurang menjadi Rp65.000
-    const cartSection = screen.getByRole('region', { name: /Keranjang Belanja/i });
-    expect(cartSection).toHaveTextContent(/Total Tagihan/i);
-    expect(cartSection).toHaveTextContent(/65\.000/);
+    const ticketPages = screen.getAllByTestId('pos-print-ticket-page');
+    expect(ticketPages).toHaveLength(2);
+    expect(within(ticketPages[0]).getByText('TKT-QRIS-01')).toBeInTheDocument();
+    expect(within(ticketPages[0]).getByText(/Kategori: Regular/i)).toBeInTheDocument();
   });
 
-  it('harus menyediakan pilihan pembayaran CASH/QRIS dan menghitung kembalian uang tunai secara otomatis', async () => {
-    render(<PosPage />);
-
-    await waitFor(() => {
-      expect(screen.getByText('Tiket Batch 1')).toBeInTheDocument();
+  it('dapat membatalkan tagihan QRIS (EXPIRED) dan mengembalikan stok lokal', async () => {
+    mockPosFetch({
+      onPostTransaction: () =>
+        jsonRes(
+          {
+            success: true,
+            data: {
+              noInvoice: 'TRX-QRIS-CANCEL',
+              totalBayar: 75000,
+              status: 'PENDING',
+              payment: { qrString: '000201010212QRIS-CANCEL', status: 'PENDING' },
+            },
+          },
+          201
+        ),
+      onPostWebhook: () => jsonRes({ success: true, data: { status: 'EXPIRED', restored: true } }),
     });
 
-    // Tambahkan tiket Batch 1 (Rp75.000)
-    const addButtons = screen.getAllByRole('button', { name: /\+ Tambah/i });
-    fireEvent.click(addButtons[0]);
+    render(<PosPage />);
+    await selectPosEvent('1');
+    await waitFor(() => expect(screen.getByText('Tiket Regular')).toBeInTheDocument());
 
-    // Periksa tombol metode pembayaran (segmented toggle teks bersih "Tunai" dan "QRIS" tanpa emoji)
-    const cashBtn = screen.getByRole('button', { name: /^(?:Tunai|CASH \(Tunai\))$/i });
-    const qrisBtn = screen.getByRole('button', { name: /^(?:QRIS|QRIS Dinamis)$/i });
-    expect(cashBtn).toBeInTheDocument();
-    expect(qrisBtn).toBeInTheDocument();
-    expect(cashBtn).toHaveTextContent('Tunai');
-    expect(qrisBtn).toHaveTextContent('QRIS');
-    expect(cashBtn).not.toHaveTextContent('💵');
-    expect(qrisBtn).not.toHaveTextContent('📱');
+    fireEvent.click(screen.getAllByRole('button', { name: /Add/i })[0]);
+    fireEvent.click(screen.getByRole('button', { name: /^QRIS$/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Buat Tagihan QRIS/i }));
 
-    // Uji peralihan toggle ke QRIS dan kembali ke Tunai
-    fireEvent.click(qrisBtn);
-    expect(screen.getByText(/QRIS Kasir Stand-Up/i)).toBeInTheDocument();
-    fireEvent.click(cashBtn);
+    await waitFor(() => {
+      expect(
+        screen.getByRole('heading', { level: 2, name: /Menunggu Pembayaran QRIS/i })
+      ).toBeInTheDocument();
+    });
 
-    // Secara default metode adalah CASH, masukkan nominal uang diterima
-    const cashInput = screen.getByPlaceholderText(/Contoh: 100000/i);
-    expect(cashInput).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Batalkan Tagihan/i }));
 
-    // Uji jika uang kurang (misal bayar 50.000 untuk tagihan 75.000)
-    fireEvent.change(cashInput, { target: { value: '50000' } });
-    expect(screen.getByText(/Uang Kurang:/i)).toBeInTheDocument();
-    expect(screen.getByText(/25\.000/)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Tagihan QRIS dibatalkan\. Kuota tiket dan stok telah dikembalikan/i)
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByRole('heading', { name: /Menunggu Pembayaran QRIS/i })).not.toBeInTheDocument();
+  });
 
-    // Uji jika uang lebih (misal bayar 100.000 untuk tagihan 75.000)
-    fireEvent.change(cashInput, { target: { value: '100000' } });
-    expect(screen.getByText(/Uang Kembalian:/i)).toBeInTheDocument();
-    expect(screen.getByText(/25\.000/)).toBeInTheDocument();
+  it('menampilkan panel Mode Sandbox & tombol Cek Status Pembayaran saat Midtrans Sandbox aktif', async () => {
+    mockPosFetch({
+      onPostTransaction: () =>
+        jsonRes(
+          {
+            success: true,
+            data: {
+              noInvoice: 'TRX-QRIS-SB-001',
+              totalBayar: 75000,
+              status: 'PENDING',
+              payment: {
+                qrString: '000201010212QRIS-SANDBOX-001',
+                qrImageUrl: 'https://api.sandbox.midtrans.com/v2/qris/tx-1/qr-code',
+                gatewayMode: 'sandbox',
+                status: 'PENDING',
+              },
+            },
+          },
+          201
+        ),
+      onGetTransaction: () =>
+        jsonRes({
+          success: true,
+          data: {
+            no_invoice: 'TRX-QRIS-SB-001',
+            status_transaksi: 'PAID',
+            total_bayar: 75000,
+            tickets: [
+              { kode_tiket: 'TKT-SB-0001', qr_code_hash: 'QRH-SB-1', tierId: 1, tierName: 'Regular' },
+            ],
+          },
+        }),
+    });
 
-    // Uji tombol shortcut nominal cepat (misal tombol 200.000)
-    const preset200k = screen.getByRole('button', { name: '200.000' });
-    fireEvent.click(preset200k);
-    expect(cashInput).toHaveValue(200000);
-    expect(screen.getByText(/125\.000/)).toBeInTheDocument();
+    render(<PosPage />);
+    await selectPosEvent('1');
+    await waitFor(() => expect(screen.getByText('Tiket Regular')).toBeInTheDocument());
 
-    // Tombol bayar transaksi aktif
-    const payBtn = screen.getByRole('button', { name: /Bayar Transaksi/i });
-    expect(payBtn).not.toBeDisabled();
+    fireEvent.click(screen.getAllByRole('button', { name: /Add/i })[0]);
+    fireEvent.click(screen.getByRole('button', { name: /^QRIS$/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Buat Tagihan QRIS/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Mode Sandbox Midtrans/i)).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: /Salin URL QR Sandbox/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Konfirmasi Pembayaran Diterima/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Cek Status Pembayaran/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('heading', { level: 2, name: /Pembayaran Berhasil/i })
+      ).toBeInTheDocument();
+    });
   });
 });

@@ -1,35 +1,71 @@
 /**
  * ============================================================================
- * MODUL          : Pemesanan Mandiri Daring - E-Tiket Sukses (src/app/order/success/[invoice]/page.js)
- * REFERENSI      : DPPL-01 Bab 2.3 & SKPL KF-04, KF-06 (Ringkasan Sukses & E-Tiket)
- * PENGEMBANG     : Keishin Naufa Alfaridzhi - 103112400061 (Lead UI/UX & Frontend)
- * DESKRIPSI      : Halaman ringkasan pemesanan sukses dan kartu digital E-Ticket
- *                  penonton: menampilkan QR visual SVG, nomor invoice, nama
- *                  pemesan, dan petunjuk check-in gate di venue acara.
+ * MODUL          : Pemesanan Mandiri Daring - Langkah 4 Pembayaran
+ *                  (src/app/order/success/[invoice]/page.js)
+ * REFERENSI      : Figma Web - Order/4 (250:3215) & SKPL KF-04, KF-05
+ * DESKRIPSI      : Langkah 4 dari 5 alur pemesanan tiket mandiri daring:
+ *                  Fokus pada penyelesaian pembayaran (QRIS dinamis atau
+ *                  Virtual Account) beserta hitung mundur 30 menit dan polling
+ *                  otomatis. Saat status menjadi PAID, langsung otomatis
+ *                  berpindah ke Langkah 5 (/order/receipt/[invoice]) sehingga
+ *                  QR pembayaran tidak lagi tampil.
  * ============================================================================
  */
 
 'use client';
 
-import { useState, useEffect, use, Suspense } from 'react';
+import { useState, useEffect, useRef, use, Suspense } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import QrCodeSvg from '@/components/QrCodeSvg';
 
-function formatRupiah(number) {
-  return new Intl.NumberFormat('id-ID', {
-    style: 'currency',
-    currency: 'IDR',
-    maximumFractionDigits: 0,
-  }).format(number || 0);
+const MIDTRANS_QRIS_SIMULATOR_URL =
+  'https://simulator.sandbox.midtrans.com/qris/index';
+const DEFAULT_ORDER_TIMEOUT_SECONDS = 15 * 60;
+
+function getMidtransVaSimulatorUrl(bank) {
+  const clean = ['bca', 'bni', 'bri'].includes(String(bank || '').toLowerCase())
+    ? String(bank).toLowerCase()
+    : 'bca';
+  return `https://simulator.sandbox.midtrans.com/${clean}/va/index`;
 }
 
-function OrderSuccessContent({ params }) {
+function formatAngka(number) {
+  return new Intl.NumberFormat('id-ID', {
+    maximumFractionDigits: 0,
+  }).format(Number(number) || 0);
+}
+
+function computeRemainingSeconds(expiryIso, fallbackSeconds) {
+  if (!expiryIso) return fallbackSeconds;
+  const targetMs = new Date(expiryIso).getTime();
+  if (Number.isNaN(targetMs)) return fallbackSeconds;
+  return Math.max(0, Math.floor((targetMs - Date.now()) / 1000));
+}
+
+function OrderPaymentContent({ params }) {
+  const router = useRouter();
+  const routerRef = useRef(router);
+  useEffect(() => {
+    routerRef.current = router;
+  }, [router]);
   const resolvedParams = use(params);
   const invoice = resolvedParams?.invoice
     ? decodeURIComponent(resolvedParams.invoice)
     : '';
 
-  const [loading, setLoading] = useState(true);
   const [transaction, setTransaction] = useState(null);
+  const [remainingSeconds, setRemainingSeconds] = useState(DEFAULT_ORDER_TIMEOUT_SECONDS);
+  const [copiedVa, setCopiedVa] = useState(false);
+  const [copiedSandboxUrl, setCopiedSandboxUrl] = useState(false);
+  const [checkingStatus, setCheckingStatus] = useState(false);
+  const [statusFeedback, setStatusFeedback] = useState('');
+  const [showChangeMethod, setShowChangeMethod] = useState(false);
+  const [nextMethod, setNextMethod] = useState('QRIS');
+  const [nextVaBank, setNextVaBank] = useState('bca');
+  const [changingMethod, setChangingMethod] = useState(false);
+  const [changeMethodError, setChangeMethodError] = useState('');
+
   const [checkoutData] = useState(() => {
     if (typeof window === 'undefined' || !invoice) return null;
     try {
@@ -40,289 +76,619 @@ function OrderSuccessContent({ params }) {
     }
   });
 
-  // Ambil data transaksi dari API
-  useEffect(() => {
-    if (!invoice) return;
+  const paymentStatus = String(
+    transaction?.status_transaksi || checkoutData?.status || 'PENDING'
+  ).toUpperCase();
+  const isPaid = paymentStatus === 'PAID';
+  const isExpired = paymentStatus === 'EXPIRED';
 
+  const paymentMethod = String(
+    transaction?.metode_pembayaran ||
+      checkoutData?.customer?.metode_pembayaran ||
+      checkoutData?.payment?.method ||
+      'QRIS'
+  ).toUpperCase();
+
+  const qrString =
+    transaction?.payment_qr_string ||
+    checkoutData?.payment?.qrString ||
+    `QRIS-${invoice}-${transaction?.total_bayar ?? checkoutData?.totalBayar ?? 0}`;
+  const qrImageUrl =
+    transaction?.payment_qr_url || checkoutData?.payment?.qrImageUrl || null;
+  const gatewayMode =
+    transaction?.gateway_mode || checkoutData?.payment?.gatewayMode || 'simulation';
+  const vaNumber =
+    transaction?.payment_va_number || checkoutData?.payment?.vaNumber || '';
+  const vaBank = String(
+    transaction?.payment_va_bank || checkoutData?.payment?.vaBank || 'bca'
+  ).toLowerCase();
+
+  useEffect(() => {
+    if (!invoice) return undefined;
     let ignore = false;
+    let pollTimer = null;
 
     async function fetchTransaction() {
       try {
         const res = await fetch(
-          `/api/transactions?invoice=${encodeURIComponent(invoice)}`
+          `/api/transactions?invoice=${encodeURIComponent(
+            invoice
+          )}&include_tickets=true&include_event=true&include_tier=true&include_details=true&sync_gateway=true`
         );
         const json = await res.json();
-        if (!ignore) {
-          if (json.success && json.data) {
-            setTransaction(json.data);
+        if (!ignore && json.success && json.data) {
+          setTransaction(json.data);
+          const expiryIso =
+            json.data.payment_expires_at_iso ||
+            checkoutData?.payment?.expiryTimeIso ||
+            null;
+          if (expiryIso) {
+            setRemainingSeconds(
+              computeRemainingSeconds(expiryIso, DEFAULT_ORDER_TIMEOUT_SECONDS)
+            );
           }
-          setLoading(false);
+          const nextStatus = String(json.data.status_transaksi || '').toUpperCase();
+          if (nextStatus === 'PAID') {
+            if (pollTimer) {
+              clearInterval(pollTimer);
+              pollTimer = null;
+            }
+            try {
+              sessionStorage.removeItem('impal_active_pending_invoice');
+            } catch {
+              // Ignore
+            }
+            routerRef.current.replace(`/order/receipt/${encodeURIComponent(invoice)}`);
+          } else if (nextStatus === 'EXPIRED' && pollTimer) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+            try {
+              sessionStorage.removeItem('impal_active_pending_invoice');
+            } catch {
+              // Ignore
+            }
+          }
         }
-      } catch (err) {
-        console.error('Galat saat mengambil data invoice:', err);
-        if (!ignore) setLoading(false);
+      } catch {
+        // Fallback ke checkoutData tersimpan
       }
     }
 
     fetchTransaction();
+    pollTimer = setInterval(fetchTransaction, 4000);
 
     return () => {
       ignore = true;
+      if (pollTimer) clearInterval(pollTimer);
     };
-  }, [invoice]);
+  }, [invoice, checkoutData]);
 
-  // Data gabungan untuk tampilan
+  useEffect(() => {
+    if (isPaid || isExpired) return undefined;
+    const interval = setInterval(() => {
+      setRemainingSeconds((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [isPaid, isExpired]);
+
+  const handleCopyVa = async () => {
+    if (!vaNumber) return;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(vaNumber);
+      }
+      setCopiedVa(true);
+      setTimeout(() => setCopiedVa(false), 2000);
+    } catch {
+      setCopiedVa(false);
+    }
+  };
+
+  const handleCopySandboxUrl = async () => {
+    if (!qrImageUrl) return;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(qrImageUrl);
+      }
+      setCopiedSandboxUrl(true);
+      setTimeout(() => setCopiedSandboxUrl(false), 2000);
+    } catch {
+      setCopiedSandboxUrl(false);
+    }
+  };
+
+  const handleCheckStatusNow = async () => {
+    if (!invoice || checkingStatus) return;
+    setCheckingStatus(true);
+    setStatusFeedback('');
+    try {
+      const res = await fetch(
+        `/api/transactions?invoice=${encodeURIComponent(
+          invoice
+        )}&include_tickets=true&include_event=true&include_tier=true&include_details=true&sync_gateway=true`
+      );
+      const json = await res.json();
+      if (res.ok && json.success && json.data) {
+        setTransaction(json.data);
+        const nextStatus = String(json.data.status_transaksi || '').toUpperCase();
+        if (nextStatus === 'PAID') {
+          routerRef.current.replace(`/order/receipt/${encodeURIComponent(invoice)}`);
+        } else if (nextStatus === 'EXPIRED') {
+          setStatusFeedback('Tagihan kedaluwarsa. Kuota tiket telah dikembalikan.');
+        } else {
+          setStatusFeedback(
+            'Pembayaran belum terdeteksi. Silakan selesaikan pembayaran lalu coba lagi.'
+          );
+        }
+      } else {
+        setStatusFeedback(json.message || 'Gagal memeriksa status pembayaran.');
+      }
+    } catch {
+      setStatusFeedback('Gagal menghubungi server pembayaran. Coba lagi.');
+    } finally {
+      setCheckingStatus(false);
+    }
+  };
+
+  const handleOpenChangeMethod = () => {
+    setNextMethod(paymentMethod === 'VA' ? 'QRIS' : 'VA');
+    setNextVaBank(vaBank || 'bca');
+    setChangeMethodError('');
+    setShowChangeMethod((prev) => !prev);
+  };
+
+  const handleSubmitChangeMethod = async () => {
+    if (!invoice || changingMethod) return;
+    setChangingMethod(true);
+    setChangeMethodError('');
+    setStatusFeedback('');
+    try {
+      const res = await fetch('/api/payments/change-method', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          no_invoice: invoice,
+          metode_pembayaran: nextMethod,
+          va_bank: nextMethod === 'VA' ? nextVaBank : undefined,
+        }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success && json.data?.payment) {
+        const p = json.data.payment;
+        setTransaction((prev) => ({
+          ...(prev || {}),
+          no_invoice: invoice,
+          metode_pembayaran: nextMethod,
+          status_transaksi: 'PENDING',
+          gateway_mode: p.gatewayMode || prev?.gateway_mode || gatewayMode,
+          payment_qr_string: nextMethod === 'QRIS' ? p.qrString || null : null,
+          payment_qr_url: nextMethod === 'QRIS' ? p.qrImageUrl || null : null,
+          payment_va_number: nextMethod === 'VA' ? p.vaNumber || null : null,
+          payment_va_bank: nextMethod === 'VA' ? p.vaBank || nextVaBank : null,
+          payment_expires_at_iso: p.expiryTimeIso || null,
+        }));
+        setRemainingSeconds(
+          computeRemainingSeconds(p.expiryTimeIso, DEFAULT_ORDER_TIMEOUT_SECONDS)
+        );
+        try {
+          const cachedRaw = sessionStorage.getItem(`impal_checkout_${invoice}`);
+          if (cachedRaw) {
+            const parsed = JSON.parse(cachedRaw);
+            sessionStorage.setItem(
+              `impal_checkout_${invoice}`,
+              JSON.stringify({
+                ...parsed,
+                payment: p,
+                customer: {
+                  ...(parsed.customer || {}),
+                  metode_pembayaran: nextMethod,
+                },
+              })
+            );
+          }
+        } catch {
+          // Ignore storage error
+        }
+        setShowChangeMethod(false);
+        setStatusFeedback(
+          json.message || 'Metode pembayaran berhasil diubah tanpa mengurangi kuota lagi.'
+        );
+      } else if (json?.data?.alreadyPaid) {
+        routerRef.current.replace(`/order/receipt/${encodeURIComponent(invoice)}`);
+      } else {
+        setChangeMethodError(json.message || 'Gagal mengubah metode pembayaran.');
+      }
+    } catch {
+      setChangeMethodError('Gagal menghubungi server untuk mengubah metode pembayaran.');
+    } finally {
+      setChangingMethod(false);
+    }
+  };
+
+  const hours = String(Math.floor(remainingSeconds / 3600)).padStart(2, '0');
+  const minutes = String(Math.floor((remainingSeconds % 3600) / 60)).padStart(2, '0');
+  const seconds = String(remainingSeconds % 60).padStart(2, '0');
+
   const customerName =
     transaction?.nama_pemesan ||
     checkoutData?.customer?.nama_pemesan ||
     'Penonton Stand-Up';
-
   const customerEmail =
     transaction?.email_pemesan ||
     checkoutData?.customer?.email_pemesan ||
-    'penonton@email.com';
-
+    '-';
   const customerPhone =
     transaction?.no_telp_pemesan ||
     checkoutData?.customer?.no_telp_pemesan ||
     '-';
-
   const totalBayar =
-    transaction?.total_bayar || checkoutData?.totalBayar || 0;
-
-  const paymentStatus =
-    transaction?.status_transaksi || checkoutData?.status || 'PAID';
-
-  const paymentMethod =
-    transaction?.metode_pembayaran ||
-    checkoutData?.payment?.method ||
-    'QRIS';
-
-  const qrVisualString =
-    checkoutData?.payment?.qrString ||
-    `QRHASH-${invoice}-TKTDIGITAL-2026`;
+    transaction?.total_bayar ?? checkoutData?.totalBayar ?? 0;
+  const eventInfo = transaction?.event || checkoutData?.event || null;
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col font-sans pb-16">
-      {/* Header Bar */}
-      <header className="bg-white border-b border-slate-200 px-4 py-3 sticky top-0 z-30 shadow-xs">
-        <div className="max-w-xl mx-auto flex items-center justify-between">
+    <div className="min-h-screen bg-[#f4f4f5] text-[#18181b] flex flex-col items-center justify-center px-4 py-8 sm:py-12">
+      <div className="w-full max-w-[378px] flex flex-col gap-4">
+        {/* Top Row: < Beranda | Order */}
+        <div className="flex items-center justify-between w-full">
           <Link
             href="/"
-            className="flex items-center gap-2 text-slate-700 hover:text-slate-900 text-xs font-semibold"
+            className="inline-flex items-center gap-1 min-h-[44px] pr-2 text-base font-medium text-[#52525c] hover:text-[#18181b] transition-colors"
           >
-            <svg
-              className="w-4 h-4"
-              fill="none"
-              viewBox="0 0 24 24"
-              stroke="currentColor"
-              strokeWidth="2.2"
-            >
-              <path strokeLinecap="round" strokeLinejoin="round" d="M10 19l-7-7m0 0l7-7m-7 7h18" />
-            </svg>
+            <img
+              src="/figma/d9294.svg"
+              alt=""
+              aria-hidden="true"
+              className="size-6 shrink-0"
+            />
             <span>Beranda</span>
           </Link>
-          <span className="font-extrabold text-slate-900 text-sm">
-            Tiket<span className="text-blue-600">.</span> E-Ticket
-          </span>
-          <span className="w-16"></span>
-        </div>
-      </header>
-
-      {/* Main Content */}
-      <main className="max-w-xl w-full mx-auto p-4 sm:p-6 space-y-6">
-        {/* Step Indicator 4 of 4 (Complete) */}
-        <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-xs">
-          <div className="flex items-center justify-between text-xs font-bold mb-2">
-            <span className="text-emerald-600">Langkah 4 dari 4: Sukses!</span>
-            <span className="text-slate-500">E-Tiket Diterbitkan</span>
-          </div>
-          <div className="w-full bg-slate-100 rounded-full h-1.5 overflow-hidden">
-            <div className="bg-emerald-500 h-1.5 rounded-full w-full"></div>
-          </div>
+          <h1 className="text-[20px] font-bold text-[#18181b]">Order</h1>
         </div>
 
-        {/* Hero Card Konfirmasi Sukses */}
-        <div className="text-center space-y-2">
-          <div className="w-14 h-14 rounded-full bg-emerald-100 text-emerald-600 mx-auto flex items-center justify-center shadow-xs">
-            <svg
-              className="w-8 h-8"
-              fill="none"
-              viewBox="0 0 24 24"
-              stroke="currentColor"
-              strokeWidth="2.5"
-            >
-              <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
-            </svg>
-          </div>
-          <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900">
-            Pemesanan Berhasil!
-          </h1>
-          <p className="text-xs sm:text-sm text-slate-500">
-            E-Tiket resmi Stand-Up Comedy Night Anda siap digunakan.
-          </p>
-        </div>
-
-        {/* Digital E-Ticket Card (Branding Stand-Up Comedy) */}
-        <div className="bg-white border-2 border-slate-300 rounded-3xl overflow-hidden shadow-lg">
-          {/* Top Ticket Header (Navy Surface #0F172A) */}
-          <div className="bg-slate-900 text-white p-5 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md bg-blue-500/20 text-blue-300 border border-blue-500/30">
-                Official E-Ticket
-              </span>
-              <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-emerald-400/20 text-emerald-300 border border-emerald-400/30">
-                {paymentStatus === 'PAID' ? 'LUNAS / VALID' : 'PENDING'}
-              </span>
-            </div>
-
-            <h2 className="text-lg font-extrabold tracking-tight">
-              Stand-Up Comedy Night: Purwokerto
-            </h2>
-
-            <div className="text-xs text-slate-300 flex flex-wrap gap-x-4 gap-y-1 pt-1">
-              <span>Sabtu, 24 Okt 2026</span>
-              <span>&bull;</span>
-              <span>16.00 WIB</span>
-              <span>&bull;</span>
-              <span>Gedung Serbaguna</span>
+        {/* Main Card: Langkah 4 dari 5 */}
+        <main className="bg-[#fafafa] border border-[#e4e4e7] rounded-[16px] p-6 shadow-[0_1px_1.5px_rgba(0,0,0,0.1)] flex flex-col gap-6">
+          {/* Progress Bar: Langkah 4 dari 5 */}
+          <div className="flex flex-col gap-2 w-full">
+            <span className="text-xs font-bold text-[#18181b]">Langkah 4 dari 5</span>
+            <div className="w-full h-2 bg-[#e4e4e7] rounded-full overflow-hidden">
+              <div className="h-full w-4/5 bg-[#ad46ff] rounded-full transition-all" />
             </div>
           </div>
 
-          {/* Ticket Perforation Tear Effect */}
-          <div className="relative bg-white py-1">
-            <div className="absolute left-0 -top-3 w-6 h-6 rounded-full bg-slate-50 border-r-2 border-slate-300"></div>
-            <div className="absolute right-0 -top-3 w-6 h-6 rounded-full bg-slate-50 border-l-2 border-slate-300"></div>
-            <div className="border-b-2 border-dashed border-slate-200 mx-7 my-2"></div>
-          </div>
+          {/* Status Pembayaran + Countdown + QR Pembayaran / Virtual Account */}
+          <section className="flex flex-col items-center gap-4 w-full">
+            <div className="w-full flex items-center justify-between gap-2 text-left">
+              <h2 className="text-base font-bold text-[#18181b]">
+                {isPaid
+                  ? 'Pembayaran Berhasil'
+                  : isExpired
+                  ? 'Pembayaran Kedaluwarsa'
+                  : 'Menunggu Pembayaran'}
+              </h2>
+              {isPaid && (
+                <span className="px-2 py-0.5 rounded-[6px] bg-[#dcfce7] text-[#15803d] text-xs font-medium">
+                  PAID
+                </span>
+              )}
+              {isExpired && (
+                <span className="px-2 py-0.5 rounded-[6px] bg-[#fee2e2] text-[#b91c1c] text-xs font-medium">
+                  EXPIRED
+                </span>
+              )}
+            </div>
 
-          {/* Ticket Body Content */}
-          <div className="p-5 sm:p-6 space-y-5">
-            {/* Visual QR Code SVG Box */}
-            <div className="text-center space-y-3">
-              <div className="w-48 h-48 mx-auto bg-white p-3 rounded-2xl border-2 border-slate-900 shadow-md flex items-center justify-center">
-                {/* SVG Visual QR Barcode Representation */}
-                <svg
-                  className="w-full h-full text-slate-900"
-                  viewBox="0 0 100 100"
-                  fill="currentColor"
-                  aria-label="QR Code E-Tiket"
+            {isPaid ? (
+              <div className="w-full py-4 flex flex-col items-center gap-3 text-center">
+                <p className="text-sm text-[#52525c]">
+                  Pembayaran diterima. Mengarahkan Anda ke halaman Struk &amp; E-Tiket...
+                </p>
+                <Link
+                  href={`/order/receipt/${encodeURIComponent(invoice)}`}
+                  className="inline-flex items-center justify-center min-h-[44px] px-4 py-2 rounded-[8px] bg-[#ffdf20] border border-[#fdc700] text-sm font-medium text-[#09090b]"
                 >
-                  {/* Top-Left Corner Box */}
-                  <rect x="5" y="5" width="26" height="26" fill="#0F172A" rx="4" />
-                  <rect x="9" y="9" width="18" height="18" fill="#FFFFFF" rx="2" />
-                  <rect x="13" y="13" width="10" height="10" fill="#0F172A" rx="1" />
-
-                  {/* Top-Right Corner Box */}
-                  <rect x="69" y="5" width="26" height="26" fill="#0F172A" rx="4" />
-                  <rect x="73" y="9" width="18" height="18" fill="#FFFFFF" rx="2" />
-                  <rect x="77" y="13" width="10" height="10" fill="#0F172A" rx="1" />
-
-                  {/* Bottom-Left Corner Box */}
-                  <rect x="5" y="69" width="26" height="26" fill="#0F172A" rx="4" />
-                  <rect x="9" y="73" width="18" height="18" fill="#FFFFFF" rx="2" />
-                  <rect x="13" y="77" width="10" height="10" fill="#0F172A" rx="1" />
-
-                  {/* Data Pattern Matrix Blocks */}
-                  <rect x="36" y="8" width="8" height="8" fill="#0F172A" />
-                  <rect x="48" y="8" width="6" height="6" fill="#0F172A" />
-                  <rect x="58" y="10" width="6" height="8" fill="#0F172A" />
-
-                  <rect x="36" y="20" width="10" height="6" fill="#0F172A" />
-                  <rect x="50" y="18" width="8" height="8" fill="#0F172A" />
-
-                  <rect x="8" y="36" width="10" height="6" fill="#0F172A" />
-                  <rect x="22" y="36" width="6" height="10" fill="#0F172A" />
-                  <rect x="36" y="34" width="8" height="8" fill="#0F172A" />
-                  <rect x="48" y="36" width="14" height="6" fill="#0F172A" />
-                  <rect x="68" y="36" width="8" height="10" fill="#0F172A" />
-                  <rect x="82" y="36" width="10" height="6" fill="#0F172A" />
-
-                  <rect x="8" y="50" width="8" height="10" fill="#0F172A" />
-                  <rect x="20" y="50" width="12" height="6" fill="#0F172A" />
-                  <rect x="38" y="48" width="10" height="10" fill="#0F172A" />
-                  <rect x="54" y="50" width="8" height="8" fill="#0F172A" />
-                  <rect x="70" y="50" width="10" height="6" fill="#0F172A" />
-                  <rect x="84" y="50" width="8" height="8" fill="#0F172A" />
-
-                  <rect x="36" y="66" width="8" height="8" fill="#0F172A" />
-                  <rect x="50" y="64" width="12" height="6" fill="#0F172A" />
-                  <rect x="68" y="66" width="6" height="10" fill="#0F172A" />
-                  <rect x="80" y="66" width="12" height="8" fill="#0F172A" />
-
-                  <rect x="36" y="80" width="10" height="8" fill="#0F172A" />
-                  <rect x="52" y="78" width="8" height="12" fill="#0F172A" />
-                  <rect x="66" y="82" width="12" height="8" fill="#0F172A" />
-                  <rect x="82" y="80" width="10" height="10" fill="#0F172A" />
-                </svg>
+                  Lihat Struk &amp; E-Tiket
+                </Link>
               </div>
-
-              <div>
-                <span className="text-xs font-mono font-bold text-slate-800 tracking-wider block">
-                  {invoice}
-                </span>
-                <span className="text-[11px] text-slate-400 block mt-0.5 truncate max-w-xs mx-auto">
-                  Hash: {qrVisualString.slice(0, 32)}...
-                </span>
-              </div>
-            </div>
-
-            {/* Rincian Pemilik Tiket */}
-            <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-2.5 text-xs">
-              <div className="flex justify-between">
-                <span className="text-slate-500">Nama Pemesan</span>
-                <span className="font-bold text-slate-900">{customerName}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">Email</span>
-                <span className="font-medium text-slate-700">{customerEmail}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">WhatsApp / Telp</span>
-                <span className="font-medium text-slate-700">{customerPhone}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">Metode Bayar</span>
-                <span className="font-semibold text-slate-800">{paymentMethod}</span>
-              </div>
-              <div className="flex justify-between pt-2 border-t border-slate-200 text-sm font-extrabold">
-                <span className="text-slate-900">Total Pembayaran</span>
-                <span className="text-blue-600">{formatRupiah(totalBayar)}</span>
-              </div>
-            </div>
-
-            {/* Petunjuk Check-in Gate */}
-            <div className="p-3.5 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-900 space-y-1">
-              <div className="flex items-center gap-2 font-bold">
-                <svg className="w-4 h-4 text-blue-600 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-                </svg>
-                <span>Petunjuk Check-in di Pintu Masuk (Gate):</span>
-              </div>
-              <p className="text-[11px] leading-relaxed text-blue-800 pl-6">
-                Tunjukkan layar QR Code ini langsung kepada petugas pemindai di gate masuk.
-                Satu QR berlaku untuk satu kali verifikasi pintu masuk (proteksi anti-double check-in).
+            ) : isExpired ? (
+              <p className="text-sm text-[#52525c] text-center">
+                Batas waktu pembayaran berakhir. Kuota tiket telah dikembalikan.
               </p>
+            ) : (
+              <>
+                <div className="flex flex-col items-center gap-2 text-[#52525c]">
+                  <p className="text-sm">Selesaikan pembayaran dalam:</p>
+                  <div
+                    aria-live="polite"
+                    className="flex items-center gap-2 text-[20px] font-medium tabular-nums text-[#52525c]"
+                  >
+                    <span>{hours}</span>
+                    <span className="font-normal">:</span>
+                    <span>{minutes}</span>
+                    <span className="font-normal">:</span>
+                    <span>{seconds}</span>
+                  </div>
+                </div>
+
+                {paymentMethod === 'VA' && vaNumber ? (
+                  <div className="w-full flex flex-col items-center gap-3">
+                    <div className="w-full bg-white border border-[#e4e4e7] rounded-[10px] p-4 flex flex-col items-center gap-2 text-center">
+                      <span className="px-2.5 py-0.5 rounded-[4px] bg-[#f3e8ff] text-[#581c87] text-xs font-semibold uppercase">
+                        Virtual Account {vaBank}
+                      </span>
+                      <span className="text-xs text-[#52525c]">Nomor Virtual Account</span>
+                      <p className="text-lg font-mono font-bold tracking-wider text-[#18181b] break-all">
+                        {vaNumber}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={handleCopyVa}
+                        className="min-h-[40px] px-3.5 py-1.5 rounded-[6px] bg-[#f4f4f5] hover:bg-[#e4e4e7] border border-[#d4d4d8] text-xs font-medium text-[#18181b] cursor-pointer"
+                      >
+                        {copiedVa ? 'Tersalin' : 'Salin Nomor VA'}
+                      </button>
+                      {invoice && (
+                        <p className="text-xs font-mono text-[#52525c] pt-1">{invoice}</p>
+                      )}
+                    </div>
+
+                    <p className="text-xs text-[#52525c] text-center">
+                      Transfer sesuai nominal ke nomor Virtual Account di atas. Status diperiksa
+                      otomatis setiap 4 detik.
+                    </p>
+
+                    <button
+                      type="button"
+                      disabled={checkingStatus}
+                      onClick={handleCheckStatusNow}
+                      className="w-full min-h-[44px] px-4 py-2 rounded-[8px] bg-white hover:bg-[#f4f4f5] border border-[#d4d4d8] text-sm font-medium text-[#18181b] transition-colors disabled:opacity-50 cursor-pointer"
+                    >
+                      {checkingStatus ? 'Memeriksa Status...' : 'Cek Status Pembayaran'}
+                    </button>
+
+                    {statusFeedback && (
+                      <p
+                        role="status"
+                        className="w-full p-2.5 rounded-[8px] bg-[#fffbeb] border border-amber-200 text-[#92400e] text-xs text-center"
+                      >
+                        {statusFeedback}
+                      </p>
+                    )}
+
+                    {gatewayMode === 'sandbox' && (
+                      <div className="w-full bg-[#f3e8ff] border border-[#d8b4fe] rounded-[10px] p-3 space-y-2 text-xs text-left">
+                        <p className="font-semibold text-[#581c87]">Mode Sandbox Midtrans</p>
+                        <p className="text-[#52525c]">
+                          Salin nomor VA di atas lalu tempel di Midtrans VA Simulator ({vaBank.toUpperCase()})
+                          untuk menguji pembayaran.
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={handleCopyVa}
+                            className="flex-1 min-h-[40px] px-3 py-1.5 bg-white hover:bg-[#fafafa] border border-[#c084fc] rounded-[6px] font-medium text-[#581c87] cursor-pointer"
+                          >
+                            {copiedVa ? 'Nomor VA Tersalin' : 'Salin Nomor VA'}
+                          </button>
+                          <a
+                            href={getMidtransVaSimulatorUrl(vaBank)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="flex-1 min-h-[40px] px-3 py-1.5 bg-[#6b21a8] hover:bg-[#581c87] rounded-[6px] font-medium text-white inline-flex items-center justify-center text-center"
+                          >
+                            Buka Simulator VA
+                          </a>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="py-2 w-full flex flex-col items-center gap-3">
+                    {qrString ? (
+                      <QrCodeSvg
+                        value={qrString}
+                        size={196}
+                        label={`QR Code pembayaran ${invoice}`}
+                        className="border border-[#e4e4e7] rounded-[10px] p-2 bg-white"
+                      />
+                    ) : qrImageUrl ? (
+                      <img
+                        src={qrImageUrl}
+                        alt={`QR Code pembayaran ${invoice}`}
+                        className="w-[196px] h-[196px] object-contain border border-[#e4e4e7] rounded-[10px] p-2 bg-white"
+                      />
+                    ) : null}
+                    {invoice && (
+                      <p className="text-xs font-mono text-[#52525c]">{invoice}</p>
+                    )}
+                    <p className="text-xs text-[#52525c] text-center">
+                      Pindai QRIS di atas melalui aplikasi e-wallet atau mobile banking Anda.
+                      Status diperiksa otomatis setiap 4 detik.
+                    </p>
+
+                    <button
+                      type="button"
+                      disabled={checkingStatus}
+                      onClick={handleCheckStatusNow}
+                      className="w-full min-h-[44px] px-4 py-2 rounded-[8px] bg-white hover:bg-[#f4f4f5] border border-[#d4d4d8] text-sm font-medium text-[#18181b] transition-colors disabled:opacity-50 cursor-pointer"
+                    >
+                      {checkingStatus ? 'Memeriksa Status...' : 'Cek Status Pembayaran'}
+                    </button>
+
+                    {statusFeedback && (
+                      <p
+                        role="status"
+                        className="w-full p-2.5 rounded-[8px] bg-[#fffbeb] border border-amber-200 text-[#92400e] text-xs text-center"
+                      >
+                        {statusFeedback}
+                      </p>
+                    )}
+
+                    {gatewayMode === 'sandbox' && qrImageUrl && (
+                      <div className="w-full bg-[#f3e8ff] border border-[#d8b4fe] rounded-[10px] p-3 space-y-2 text-xs text-left">
+                        <p className="font-semibold text-[#581c87]">Mode Sandbox Midtrans</p>
+                        <p className="text-[#52525c]">
+                          Salin URL gambar QR lalu tempel di Midtrans QRIS Simulator untuk
+                          menguji pembayaran.
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={handleCopySandboxUrl}
+                            className="flex-1 min-h-[40px] px-3 py-1.5 bg-white hover:bg-[#fafafa] border border-[#c084fc] rounded-[6px] font-medium text-[#581c87] cursor-pointer"
+                          >
+                            {copiedSandboxUrl ? 'URL QR Tersalin' : 'Salin URL QR Sandbox'}
+                          </button>
+                          <a
+                            href={MIDTRANS_QRIS_SIMULATOR_URL}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="flex-1 min-h-[40px] px-3 py-1.5 bg-[#6b21a8] hover:bg-[#581c87] rounded-[6px] font-medium text-white inline-flex items-center justify-center text-center"
+                          >
+                            Buka Simulator
+                          </a>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Ubah Metode Pembayaran di invoice yang sama tanpa mengurangi kuota lagi */}
+                <div className="w-full pt-1 border-t border-[#e4e4e7] space-y-2.5">
+                  <button
+                    type="button"
+                    onClick={handleOpenChangeMethod}
+                    className="w-full min-h-[40px] px-3 py-2 rounded-[8px] bg-[#f4f4f5] hover:bg-[#e4e4e7] border border-[#d4d4d8] text-xs font-medium text-[#18181b] transition-colors cursor-pointer"
+                  >
+                    {showChangeMethod ? 'Tutup Ubah Metode' : 'Ubah Metode Pembayaran'}
+                  </button>
+
+                  {showChangeMethod && (
+                    <div className="bg-white border border-[#e4e4e7] rounded-[10px] p-3 space-y-3 text-left">
+                      <p className="text-xs font-semibold text-[#18181b]">
+                        Pilih Metode Pembayaran Baru
+                      </p>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setNextMethod('QRIS')}
+                          className={`min-h-[40px] px-3 py-1.5 rounded-[6px] text-xs font-semibold cursor-pointer ${
+                            nextMethod === 'QRIS'
+                              ? 'bg-[#f3e8ff] border-[1.5px] border-[#a855f7] text-[#581c87]'
+                              : 'bg-[#f4f4f5] border border-[#d4d4d8] text-[#3f3f47]'
+                          }`}
+                        >
+                          QRIS
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setNextMethod('VA')}
+                          className={`min-h-[40px] px-3 py-1.5 rounded-[6px] text-xs font-semibold cursor-pointer ${
+                            nextMethod === 'VA'
+                              ? 'bg-[#f3e8ff] border-[1.5px] border-[#a855f7] text-[#581c87]'
+                              : 'bg-[#f4f4f5] border border-[#d4d4d8] text-[#3f3f47]'
+                          }`}
+                        >
+                          Virtual Account
+                        </button>
+                      </div>
+
+                      {nextMethod === 'VA' && (
+                        <div className="space-y-1.5">
+                          <p className="text-[11px] font-medium text-[#52525c]">Pilih Bank VA</p>
+                          <div className="grid grid-cols-3 gap-2">
+                            {['bca', 'bni', 'bri'].map((bank) => (
+                              <button
+                                key={bank}
+                                type="button"
+                                onClick={() => setNextVaBank(bank)}
+                                className={`min-h-[36px] rounded-[6px] text-xs font-semibold uppercase cursor-pointer ${
+                                  nextVaBank === bank
+                                    ? 'bg-[#f3e8ff] border-[1.5px] border-[#a855f7] text-[#581c87]'
+                                    : 'bg-[#f4f4f5] border border-[#d4d4d8] text-[#3f3f47]'
+                                }`}
+                              >
+                                {bank}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {changeMethodError && (
+                        <p role="alert" className="text-xs text-[#b91c1c]">
+                          {changeMethodError}
+                        </p>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={changingMethod}
+                        onClick={handleSubmitChangeMethod}
+                        className="w-full min-h-[40px] px-3 py-2 rounded-[8px] bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] text-xs font-semibold text-[#09090b] disabled:opacity-50 cursor-pointer"
+                      >
+                        {changingMethod ? 'Mengubah Metode...' : 'Terapkan Metode Baru'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </section>
+
+          {/* Summary Box */}
+          <div className="bg-white border border-[#e4e4e7] rounded-[8px] px-3 py-3 flex flex-col gap-2 w-full">
+            {eventInfo?.namaAcara && (
+              <div className="pb-2 mb-0.5 border-b border-[#f4f4f5] space-y-0.5">
+                <p className="text-[11px] font-medium text-[#6b21a8]">Detail Acara</p>
+                <p className="text-sm font-bold text-[#18181b]">{eventInfo.namaAcara}</p>
+                {(eventInfo.tanggalAcara || eventInfo.lokasi) && (
+                  <p className="text-xs text-[#52525c]">
+                    {[
+                      eventInfo.tanggalAcara,
+                      eventInfo.jamMulai ? `${eventInfo.jamMulai} WIB` : null,
+                      eventInfo.lokasi,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </p>
+                )}
+              </div>
+            )}
+            <div className="flex flex-col gap-1 text-sm text-[#52525c]">
+              <div className="flex items-center justify-between gap-2">
+                <span>Nama Pemesan</span>
+                <span className="font-medium text-[#18181b] truncate max-w-[190px]">
+                  {customerName}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span>Email</span>
+                <span className="truncate max-w-[190px]">{customerEmail}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span>No. Whatsapp</span>
+                <span className="font-medium text-[#18181b]">{customerPhone}</span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between text-base pt-1.5 border-t border-[#f4f4f5]">
+              <span className="font-medium text-[#18181b]">Total Pembayaran</span>
+              <span className="font-medium text-[#18181b]">
+                <span className="text-[#52525c] font-normal mr-1">Rp</span>
+                {formatAngka(totalBayar)}
+              </span>
             </div>
           </div>
-        </div>
 
-        {/* Tombol Navigasi Bawah */}
-        <div className="flex flex-col sm:flex-row gap-3">
-          <Link
-            href="/order"
-            className="flex-1 py-3 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white text-xs sm:text-sm font-bold rounded-xl shadow-xs transition-colors text-center"
-          >
-            Pesan Tiket Baru
-          </Link>
+          {/* Kembali ke Halaman Utama */}
           <Link
             href="/"
-            className="flex-1 py-3 bg-white hover:bg-slate-100 text-slate-700 text-xs sm:text-sm font-semibold rounded-xl border border-slate-300 transition-colors text-center"
+            className="w-full min-h-[48px] px-4 py-3.5 bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] rounded-[8px] text-base font-medium text-[#09090b] text-center transition-colors"
           >
-            Kembali ke Beranda
+            Kembali ke Halaman Utama
           </Link>
-        </div>
-      </main>
+        </main>
+      </div>
     </div>
   );
 }
@@ -331,12 +697,12 @@ export default function OrderSuccessPage({ params }) {
   return (
     <Suspense
       fallback={
-        <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
-          <div className="w-8 h-8 border-2 border-blue-600 border-t-transparent rounded-full animate-spin"></div>
+        <div className="min-h-screen bg-[#f4f4f5] flex items-center justify-center p-4">
+          <div className="size-8 border-2 border-[#ad46ff] border-t-transparent rounded-full animate-spin" />
         </div>
       }
     >
-      <OrderSuccessContent params={params} />
+      <OrderPaymentContent params={params} />
     </Suspense>
   );
 }

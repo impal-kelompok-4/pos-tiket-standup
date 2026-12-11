@@ -14,6 +14,8 @@ import { Addon } from '@/models/Addon';
 import { Transaksi } from '@/models/Transaksi';
 import { TransaksiDetail } from '@/models/TransaksiDetail';
 import { Promo } from '@/models/Promo';
+import { withAcidTransaction } from '@/lib/dbTransaction';
+import { MAX_TICKETS_PER_TIER } from '@/lib/orderLimits';
 
 export class OrderController {
   #ticketModel;
@@ -100,18 +102,26 @@ export class OrderController {
   // --- BUSINESS LOGIC METHODS ---
 
   /**
-   * Menambahkan tiket pilihan ke keranjang dengan validasi kuota sisa
+   * Menambahkan tiket pilihan ke keranjang dengan validasi kuota sisa & batas maksimal 4 tiket/kategori
    * @param {number} ticketId
    * @param {number} [qty=1]
    * @returns {Promise<boolean>}
    */
   async addToCart(ticketId, qty = 1) {
     const quantity = Number(qty);
-    if (quantity <= 0) {
+    if (!Number.isFinite(quantity) || quantity <= 0) {
       return false;
     }
 
-    const hasQuota = await this.#ticketModel.checkQuota(ticketId, quantity);
+    const existing = this.#cart.tickets.find(
+      (item) => Number(item.id) === Number(ticketId)
+    );
+    const nextQty = (existing ? existing.qty : 0) + quantity;
+    if (nextQty > MAX_TICKETS_PER_TIER) {
+      return false;
+    }
+
+    const hasQuota = await this.#ticketModel.checkQuota(ticketId, nextQty);
     if (!hasQuota) {
       return false;
     }
@@ -125,12 +135,8 @@ export class OrderController {
     const price = ticket ? Number(ticket.harga) : 50000;
     const tier = ticket ? ticket.tier : 'Tiket Standard';
 
-    const existing = this.#cart.tickets.find(
-      (item) => Number(item.id) === Number(ticketId)
-    );
-
     if (existing) {
-      existing.qty += quantity;
+      existing.qty = nextQty;
     } else {
       this.#cart.tickets.push({
         id: Number(ticketId),
@@ -243,6 +249,229 @@ export class OrderController {
       };
     }
 
+    // Validasi batas maksimal 4 tiket per kategori (SKPL 2.4 & 5.4)
+    for (const ticket of this.#cart.tickets) {
+      if (Number(ticket.qty) > MAX_TICKETS_PER_TIER) {
+        return {
+          success: false,
+          message: `Maksimal pembelian adalah ${MAX_TICKETS_PER_TIER} tiket per kategori dalam satu transaksi.`,
+        };
+      }
+    }
+
+    const usesDefaultDbModels =
+      this.#ticketModel instanceof Tiket &&
+      this.#addonModel instanceof Addon &&
+      this.#transactionModel instanceof Transaksi &&
+      this.#promoModel instanceof Promo &&
+      this.#detailModel instanceof TransaksiDetail;
+
+    const rawAdminFee =
+      customerData.admin_fee !== undefined
+        ? customerData.admin_fee
+        : customerData.adminFee;
+    const adminFee = Math.max(0, Number(rawAdminFee) || 0);
+    const invoiceNo =
+      customerData.no_invoice ||
+      `INV-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+
+    if (usesDefaultDbModels) {
+      const acidResult = await withAcidTransaction(async (conn) => {
+        if (!conn) return null;
+
+        // 1. Kunci baris TIKET secara deterministik (FOR UPDATE) untuk mencegah overselling
+        const sortedTickets = [...this.#cart.tickets].sort((a, b) => Number(a.id) - Number(b.id));
+        const lockedTickets = new Map();
+        for (const ticket of sortedTickets) {
+          const [rows] = await conn.execute(
+            'SELECT id, tier, harga, sisa_kuota FROM TIKET WHERE id = ? FOR UPDATE',
+            [ticket.id]
+          );
+          if (!rows || rows.length === 0 || Number(rows[0].sisa_kuota) < Number(ticket.qty)) {
+            return {
+              success: false,
+              message: `Sisa kuota untuk tiket "${ticket.tier}" tidak mencukupi kuantitas pesanan.`,
+            };
+          }
+          lockedTickets.set(Number(ticket.id), rows[0]);
+        }
+
+        // 2. Kunci baris ADDON secara deterministik (FOR UPDATE)
+        const sortedAddons = [...this.#cart.addons].sort((a, b) => Number(a.id) - Number(b.id));
+        const lockedAddons = new Map();
+        for (const addon of sortedAddons) {
+          const [rows] = await conn.execute(
+            'SELECT id, nama_item, harga, stok FROM ADDON WHERE id = ? FOR UPDATE',
+            [addon.id]
+          );
+          if (!rows || rows.length === 0 || Number(rows[0].stok) < Number(addon.qty)) {
+            return {
+              success: false,
+              message: `Stok untuk add-on "${addon.nama_item}" tidak mencukupi kuantitas pesanan.`,
+            };
+          }
+          lockedAddons.set(Number(addon.id), rows[0]);
+        }
+
+        // Hitung ulang subtotal dari harga aktual yang terkunci di database
+        const cartSummary = this.getCart();
+        const subtotal =
+          sortedTickets.reduce(
+            (sum, t) => sum + Number(lockedTickets.get(Number(t.id))?.harga ?? t.harga) * Number(t.qty),
+            0
+          ) +
+          sortedAddons.reduce(
+            (sum, a) => sum + Number(lockedAddons.get(Number(a.id))?.harga ?? a.harga) * Number(a.qty),
+            0
+          );
+
+        // 3. Kunci baris PROMO (FOR UPDATE) jika kode promo disertakan
+        let discount = 0;
+        let promoCodeUsed = null;
+        if (customerData.kode_promo && String(customerData.kode_promo).trim() !== '') {
+          const cleanPromo = String(customerData.kode_promo).trim().toUpperCase();
+          const promoEventId =
+            customerData.eventId !== undefined && customerData.eventId !== null
+              ? Number(customerData.eventId)
+              : null;
+
+          let promoRows;
+          try {
+            if (promoEventId !== null && !Number.isNaN(promoEventId)) {
+              [promoRows] = await conn.execute(
+                `SELECT kode_promo, nominal_potongan, min_transaksi, kuota_promo, tanggal_kadaluarsa
+                 FROM PROMO
+                 WHERE UPPER(kode_promo) = UPPER(?)
+                   AND event_id = ?
+                   AND kuota_promo > 0
+                   AND tanggal_kadaluarsa >= CURDATE()
+                 FOR UPDATE`,
+                [cleanPromo, promoEventId]
+              );
+            } else {
+              [promoRows] = await conn.execute(
+                `SELECT kode_promo, nominal_potongan, min_transaksi, kuota_promo, tanggal_kadaluarsa
+                 FROM PROMO
+                 WHERE UPPER(kode_promo) = UPPER(?)
+                   AND kuota_promo > 0
+                   AND tanggal_kadaluarsa >= CURDATE()
+                 FOR UPDATE`,
+                [cleanPromo]
+              );
+            }
+          } catch (promoErr) {
+            if (promoErr.code === 'ER_BAD_FIELD_ERROR') {
+              [promoRows] = await conn.execute(
+                `SELECT kode_promo, nominal_potongan, kuota_promo, tanggal_kadaluarsa
+                 FROM PROMO
+                 WHERE UPPER(kode_promo) = UPPER(?)
+                   AND kuota_promo > 0
+                   AND tanggal_kadaluarsa >= CURDATE()
+                 FOR UPDATE`,
+                [cleanPromo]
+              );
+            } else {
+              throw promoErr;
+            }
+          }
+
+          if (promoRows && promoRows.length > 0) {
+            const minTrx = Math.max(0, Number(promoRows[0].min_transaksi) || 0);
+            if (subtotal >= minTrx) {
+              discount = Math.min(subtotal, Number(promoRows[0].nominal_potongan) || 0);
+              promoCodeUsed = promoRows[0].kode_promo;
+            }
+          }
+        }
+
+        const totalBayar = Math.max(0, subtotal - discount + adminFee);
+
+        // 4. Simpan header TRANSAKSI pada koneksi transaksi yang sama
+        await conn.execute(
+          `INSERT INTO TRANSAKSI (
+            no_invoice, waktu_transaksi, id_pengguna, kode_promo,
+            nama_pemesan, email_pemesan, no_telp_pemesan,
+            metode_pembayaran, status_transaksi, total_bayar, nominal_kembalian
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            invoiceNo,
+            new Date(),
+            customerData.id_pengguna || null,
+            promoCodeUsed || null,
+            String(nama_pemesan).trim(),
+            String(email_pemesan).trim(),
+            String(no_telp_pemesan).trim(),
+            metode_pembayaran || 'QRIS',
+            'PENDING',
+            totalBayar,
+            0,
+          ]
+        );
+
+        // 5. Simpan TRANSAKSI_DETAIL & kurangi kuota tiket secara atomik
+        for (const ticket of sortedTickets) {
+          const unitPrice = Number(lockedTickets.get(Number(ticket.id))?.harga ?? ticket.harga);
+          await conn.execute(
+            `INSERT INTO TRANSAKSI_DETAIL (no_invoice, id_tiket, id_addon, kuantitas, subtotal)
+             VALUES (?, ?, NULL, ?, ?)`,
+            [invoiceNo, ticket.id, ticket.qty, unitPrice * ticket.qty]
+          );
+          const [decRes] = await conn.execute(
+            'UPDATE TIKET SET sisa_kuota = sisa_kuota - ? WHERE id = ? AND sisa_kuota >= ?',
+            [ticket.qty, ticket.id, ticket.qty]
+          );
+          if (!decRes || decRes.affectedRows === 0) {
+            throw new Error(`Kuota tiket "${ticket.tier}" habis saat transaksi berlangsung.`);
+          }
+        }
+
+        // 6. Simpan TRANSAKSI_DETAIL & kurangi stok add-on secara atomik
+        for (const addon of sortedAddons) {
+          const unitPrice = Number(lockedAddons.get(Number(addon.id))?.harga ?? addon.harga);
+          await conn.execute(
+            `INSERT INTO TRANSAKSI_DETAIL (no_invoice, id_tiket, id_addon, kuantitas, subtotal)
+             VALUES (?, NULL, ?, ?, ?)`,
+            [invoiceNo, addon.id, addon.qty, unitPrice * addon.qty]
+          );
+          const [decRes] = await conn.execute(
+            'UPDATE ADDON SET stok = stok - ? WHERE id = ? AND stok >= ?',
+            [addon.qty, addon.id, addon.qty]
+          );
+          if (!decRes || decRes.affectedRows === 0) {
+            throw new Error(`Stok add-on "${addon.nama_item}" habis saat transaksi berlangsung.`);
+          }
+        }
+
+        // 7. Kurangi kuota promo secara atomik
+        if (promoCodeUsed) {
+          await conn.execute(
+            'UPDATE PROMO SET kuota_promo = kuota_promo - 1 WHERE kode_promo = ? AND kuota_promo > 0',
+            [promoCodeUsed]
+          );
+        }
+
+        const confirmedOrder = { ...cartSummary, subtotal, discount, adminFee, totalBayar };
+        this.clearCart();
+
+        return {
+          success: true,
+          noInvoice: invoiceNo,
+          totalBayar,
+          subtotal,
+          discount,
+          adminFee,
+          status: 'PENDING',
+          message: 'Pesanan mandiri berhasil dibuat. Menunggu pembayaran.',
+          order: confirmedOrder,
+        };
+      });
+
+      if (acidResult !== null) {
+        return acidResult;
+      }
+    }
+
+    // Fallback model-injected / offline mode (unit test mock)
     // Validasi ulang ketersediaan kuota tiket
     for (const ticket of this.#cart.tickets) {
       const isAvailable = await this.#ticketModel.checkQuota(
@@ -275,24 +504,31 @@ export class OrderController {
 
     if (customerData.kode_promo && String(customerData.kode_promo).trim() !== '') {
       const cleanPromo = String(customerData.kode_promo).trim().toUpperCase();
+      const promoEventId =
+        customerData.eventId !== undefined && customerData.eventId !== null
+          ? Number(customerData.eventId)
+          : null;
       let promo = null;
       try {
         if (typeof this.#promoModel.validatePromo === 'function') {
-          promo = await this.#promoModel.validatePromo(cleanPromo);
+          promo =
+            promoEventId !== null && !Number.isNaN(promoEventId)
+              ? await this.#promoModel.validatePromo(cleanPromo, promoEventId)
+              : await this.#promoModel.validatePromo(cleanPromo);
         }
       } catch (err) {
         promo = null;
       }
       if (promo) {
-        discount = Math.min(subtotal, Number(promo.nominal_potongan) || 0);
-        promoCodeUsed = promo.kode_promo;
+        const minTrx = Math.max(0, Number(promo.min_transaksi) || 0);
+        if (subtotal >= minTrx) {
+          discount = Math.min(subtotal, Number(promo.nominal_potongan) || 0);
+          promoCodeUsed = promo.kode_promo;
+        }
       }
     }
 
-    const totalBayar = Math.max(0, subtotal - discount);
-    const invoiceNo =
-      customerData.no_invoice ||
-      `INV-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+    const totalBayar = Math.max(0, subtotal - discount + adminFee);
 
     // Simpan header transaksi dengan status PENDING
     await this.#transactionModel.saveTransaction({
@@ -340,7 +576,7 @@ export class OrderController {
       }
     }
 
-    const confirmedOrder = { ...cartSummary, subtotal, discount, totalBayar };
+    const confirmedOrder = { ...cartSummary, subtotal, discount, adminFee, totalBayar };
     this.clearCart();
 
     return {
@@ -349,6 +585,7 @@ export class OrderController {
       totalBayar,
       subtotal,
       discount,
+      adminFee,
       status: 'PENDING',
       message: 'Pesanan mandiri berhasil dibuat. Menunggu pembayaran.',
       order: confirmedOrder,

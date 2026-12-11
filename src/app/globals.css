@@ -1,26 +1,56 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --background: #f8fafc;
+  --foreground: #09090b;
 }
 
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+  --font-sans: var(--font-satoshi), var(--font-inter), system-ui, -apple-system, sans-serif;
+  --font-inter: var(--font-inter), system-ui, -apple-system, sans-serif;
+  --font-marker: var(--font-permanent-marker), cursive;
+  --font-display: var(--font-ramabhadra), sans-serif;
 }
 
 body {
   background: var(--background);
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  font-family: var(--font-satoshi), var(--font-inter), system-ui, -apple-system, sans-serif;
+  overflow-x: hidden;
+}
+
+/* Visible accessible focus ring across all interactive controls */
+:focus-visible {
+  outline: 2px solid #9810fa;
+  outline-offset: 2px;
+}
+
+/* Multi-page print layout without browser date/URL headers & footers */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 0;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #09090b !important;
+    margin: 0 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .pos-print-page {
+    padding: 14mm !important;
+    margin-top: 8mm !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .pos-print-break {
+    break-after: page;
+    page-break-after: always;
+  }
 }

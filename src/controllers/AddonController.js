@@ -41,6 +41,15 @@ export class AddonController {
   }
 
   /**
+   * Mengambil daftar produk katalog add-on milik acara tertentu
+   * @param {number} eventId
+   * @returns {Promise<Addon[]>}
+   */
+  async getAddonsByEvent(eventId) {
+    return this.#addonModel.findByEvent(Number(eventId) || 1);
+  }
+
+  /**
    * Memeriksa ketersediaan stok add-on
    * @param {number} id
    * @param {number} [qty=1]
@@ -75,11 +84,17 @@ export class AddonController {
       throw new Error('Nama item add-on wajib diisi.');
     }
 
-    const created = await this.#addonModel.create({
+    const payload = {
       nama_item: String(nama_item).trim(),
       harga: Number(harga) || 0,
       stok: Number(stok) || 0,
-    });
+    };
+
+    if (data.event_id !== undefined || data.eventId !== undefined) {
+      payload.event_id = Number(data.event_id ?? data.eventId) || 1;
+    }
+
+    const created = await this.#addonModel.create(payload);
 
     return created || true;
   }
@@ -98,6 +113,45 @@ export class AddonController {
       throw new Error('Stok produk tidak boleh bernilai negatif.');
     }
     return this.#addonModel.updateStok(Number(id), Number(qty));
+  }
+
+  /**
+   * Memperbarui detail lengkap produk add-on (nama, harga, stok)
+   * @param {number} id
+   * @param {object} data - { nama_item, harga, stok }
+   * @returns {Promise<Addon|null>}
+   */
+  async updateAddon(id, data) {
+    if (!id) {
+      throw new Error('ID produk add-on wajib diisi.');
+    }
+    const { nama_item, harga, stok } = data || {};
+    if (!nama_item || String(nama_item).trim() === '') {
+      throw new Error('Nama item add-on wajib diisi.');
+    }
+    if (harga === undefined || Number.isNaN(Number(harga)) || Number(harga) < 0) {
+      throw new Error('Harga produk tidak boleh bernilai negatif.');
+    }
+    if (stok === undefined || Number.isNaN(Number(stok)) || Number(stok) < 0) {
+      throw new Error('Stok produk tidak boleh bernilai negatif.');
+    }
+    return this.#addonModel.update(Number(id), {
+      nama_item: String(nama_item).trim(),
+      harga: Number(harga),
+      stok: Number(stok),
+    });
+  }
+
+  /**
+   * Menghapus produk add-on berdasarkan ID
+   * @param {number} id
+   * @returns {Promise<boolean>}
+   */
+  async deleteAddon(id) {
+    if (!id) {
+      throw new Error('ID produk add-on wajib diisi.');
+    }
+    return this.#addonModel.delete(Number(id));
   }
 }
 

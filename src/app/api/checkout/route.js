@@ -9,8 +9,11 @@
  */
 
 import { NextResponse } from 'next/server';
+import pool from '@/config/db';
 import { OrderController } from '@/controllers/OrderController';
 import { PaymentController } from '@/controllers/PaymentController';
+import { SESSION_COOKIE_NAME, verifySessionToken } from '@/lib/auth';
+import { validateTicketTierLimits } from '@/lib/orderLimits';
 
 export async function POST(request) {
   try {
@@ -57,6 +60,108 @@ export async function POST(request) {
       );
     }
 
+    // Validasi batas maksimal 4 tiket per kategori dalam satu transaksi (SKPL 2.4 & 5.4)
+    const ticketLimitCheck = validateTicketTierLimits(tickets);
+    if (!ticketLimitCheck.valid) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: ticketLimitCheck.message,
+        },
+        { status: 400 }
+      );
+    }
+
+    const rawEventId = body.eventId !== undefined ? body.eventId : body.event_id;
+    const requestedEventId =
+      rawEventId !== undefined && rawEventId !== null && rawEventId !== '' && !Number.isNaN(Number(rawEventId))
+        ? Number(rawEventId)
+        : null;
+    let resolvedEventInfo = null;
+
+    // Validasi status aktif acara & kesesuaian event_id item saat eventId disertakan
+    if (requestedEventId !== null) {
+      try {
+        const [eventRows] = await pool.execute(
+          'SELECT id, nama_acara, tanggal_acara, jam_mulai, lokasi, is_event_active FROM EVENT_CONFIG WHERE id = ? LIMIT 1',
+          [requestedEventId]
+        );
+        if (eventRows && eventRows.length > 0) {
+          const ev = eventRows[0];
+          if (!ev.is_event_active) {
+            return NextResponse.json(
+              {
+                success: false,
+                message: 'Acara yang dipilih sedang tidak aktif atau sudah ditutup.',
+              },
+              { status: 400 }
+            );
+          }
+          resolvedEventInfo = {
+            id: Number(ev.id),
+            namaAcara: ev.nama_acara,
+            tanggalAcara: ev.tanggal_acara,
+            jamMulai: ev.jam_mulai,
+            lokasi: ev.lokasi,
+          };
+        }
+
+        if (tickets.length > 0) {
+          const ticketIds = tickets.map((t) => Number(t.id || t.ticketId || t.tierId)).filter(Boolean);
+          if (ticketIds.length > 0) {
+            const placeholders = ticketIds.map(() => '?').join(',');
+            const [tRows] = await pool.execute(
+              `SELECT id, event_id FROM TIKET WHERE id IN (${placeholders})`,
+              ticketIds
+            );
+            const mismatched = (tRows || []).find(
+              (r) => r.event_id !== undefined && r.event_id !== null && Number(r.event_id) !== requestedEventId
+            );
+            if (mismatched) {
+              return NextResponse.json(
+                {
+                  success: false,
+                  message: 'Terdapat tiket yang tidak sesuai dengan acara yang dipilih.',
+                },
+                { status: 400 }
+              );
+            }
+          }
+        }
+
+        if (addons.length > 0) {
+          const addonIds = addons.map((a) => Number(a.id || a.addonId)).filter(Boolean);
+          if (addonIds.length > 0) {
+            const placeholders = addonIds.map(() => '?').join(',');
+            const [aRows] = await pool.execute(
+              `SELECT id, event_id FROM ADDON WHERE id IN (${placeholders})`,
+              addonIds
+            );
+            const mismatched = (aRows || []).find(
+              (r) => r.event_id !== undefined && r.event_id !== null && Number(r.event_id) !== requestedEventId
+            );
+            if (mismatched) {
+              return NextResponse.json(
+                {
+                  success: false,
+                  message: 'Terdapat produk add-on yang tidak sesuai dengan acara yang dipilih.',
+                },
+                { status: 400 }
+              );
+            }
+          }
+        }
+      } catch (validationErr) {
+        if (
+          validationErr.code !== 'ECONNREFUSED' &&
+          !validationErr.message?.includes('ECONNREFUSED') &&
+          validationErr.code !== 'ER_BAD_FIELD_ERROR'
+        ) {
+          throw validationErr;
+        }
+      }
+    }
+
     const orderController = new OrderController();
 
     // Tambahkan tiket ke keranjang
@@ -91,13 +196,38 @@ export async function POST(request) {
       }
     }
 
+    const rawAdminFee =
+      body.admin_fee !== undefined
+        ? body.admin_fee
+        : body.adminFee !== undefined
+        ? body.adminFee
+        : 0;
+    const admin_fee = Number(rawAdminFee);
+
+    if (Number.isNaN(admin_fee) || admin_fee < 0) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: 'Biaya layanan (admin_fee) tidak valid.',
+        },
+        { status: 400 }
+      );
+    }
+
+    const session = await verifySessionToken(
+      request.cookies?.get?.(SESSION_COOKIE_NAME)?.value
+    );
+
     // Proses checkout mandiri
     const checkoutResult = await orderController.checkout({
       nama_pemesan,
       email_pemesan,
       no_telp_pemesan,
       metode_pembayaran,
+      id_pengguna: customer.id_pengguna ?? body.id_pengguna ?? session?.id ?? null,
       kode_promo: body.kode_promo || body.promoCode || null,
+      admin_fee,
+      ...(requestedEventId !== null ? { eventId: requestedEventId } : {}),
     });
 
     if (!checkoutResult.success) {
@@ -110,14 +240,50 @@ export async function POST(request) {
       );
     }
 
-    // Inisiasi simulasi payment gateway
+    // Inisiasi pembayaran (Midtrans QRIS/VA Sandbox/Production atau simulasi fallback)
+    const vaBank = customer.va_bank || body.va_bank || body.vaBank || 'bca';
     const paymentController = new PaymentController();
-    const paymentSimulation = await paymentController.initiatePayment(
-      checkoutResult.noInvoice,
-      metode_pembayaran
-    );
+    let paymentInfo;
+    try {
+      paymentInfo = await paymentController.initiatePayment(
+        checkoutResult.noInvoice,
+        metode_pembayaran,
+        {
+          grossAmount: checkoutResult.totalBayar,
+          vaBank,
+          customer: {
+            nama_pemesan,
+            email_pemesan,
+            no_telp_pemesan,
+          },
+          expiryDurationMinutes: 15,
+        }
+      );
+    } catch (paymentErr) {
+      // Rollback kuota tiket, stok add-on, dan promo agar tidak terpakai jika Midtrans gagal
+      try {
+        await paymentController.webhookNotification(
+          checkoutResult.noInvoice,
+          'EXPIRED'
+        );
+      } catch {
+        // Abaikan galat sekunder saat rollback
+      }
+      return NextResponse.json(
+        {
+          success: false,
+          message:
+            'Gagal membuat tagihan pembayaran ke Midtrans. Kuota telah dikembalikan, silakan coba lagi.',
+          error: paymentErr.message,
+        },
+        { status: 502 }
+      );
+    }
 
-    checkoutResult.payment = paymentSimulation;
+    checkoutResult.payment = paymentInfo;
+    if (resolvedEventInfo) {
+      checkoutResult.event = resolvedEventInfo;
+    }
 
     return NextResponse.json(
       {

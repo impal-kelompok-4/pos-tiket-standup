@@ -9,6 +9,7 @@
  */
 
 import { TiketItem } from '@/models/TiketItem';
+import { GateScanLog } from '@/models/GateScanLog';
 
 export class ValidationController {
   #tiketItemModel;
@@ -122,6 +123,85 @@ export class ValidationController {
       message: 'Check-in berhasil! Selamat menikmati pertunjukan',
       ticketCode: ticket.kode_tiket,
     };
+  }
+
+  /**
+   * Validasi tiket pada gate untuk SATU acara terpilih.
+   * Tiket acara lain ditolak (WRONG_EVENT) dan TIDAK di-check-in.
+   * Setiap percobaan dicatat ke GATE_SCAN_LOG.
+   * @param {string} qrPayload
+   * @param {number} eventId
+   * @param {{ idPetugas?: number|null, source?: string|null }} [meta]
+   * @returns {Promise<{ status: 'VALID'|'USED'|'NOT_FOUND'|'WRONG_EVENT', isValid: boolean, message: string, ticketCode?: string, tierName?: string, eventName?: string, checkinTime?: * }>}
+   */
+  async validateForEvent(qrPayload, eventId, meta = {}) {
+    const clean = String(qrPayload || '').trim();
+    const found = await TiketItem.findWithEvent(clean);
+
+    let result;
+    if (!found) {
+      result = {
+        status: 'NOT_FOUND',
+        isValid: false,
+        message: 'Tiket palsu atau tidak terdaftar',
+      };
+    } else if (Number(found.event_id) !== Number(eventId)) {
+      result = {
+        status: 'WRONG_EVENT',
+        isValid: false,
+        message: `Tiket ini untuk acara "${found.nama_acara}", bukan acara yang dipilih.`,
+        ticketCode: found.kode_tiket,
+        tierName: found.kategori,
+        eventName: found.nama_acara,
+      };
+    } else if (found.status_kehadiran === 'Checked-In') {
+      result = {
+        status: 'USED',
+        isValid: false,
+        message: 'Tiket sudah digunakan sebelumnya',
+        ticketCode: found.kode_tiket,
+        tierName: found.kategori,
+        eventName: found.nama_acara,
+        checkinTime: found.waktu_checkin,
+      };
+    } else {
+      const mark = await TiketItem.verifyAndMarkCheckedIn(found.kode_tiket);
+      if (mark?.success) {
+        result = {
+          status: 'VALID',
+          isValid: true,
+          message: 'Check-in berhasil! Selamat menikmati pertunjukan',
+          ticketCode: found.kode_tiket,
+          tierName: found.kategori,
+          eventName: found.nama_acara,
+        };
+      } else {
+        result = {
+          status: 'USED',
+          isValid: false,
+          message: mark?.message || 'Tiket sudah digunakan sebelumnya',
+          ticketCode: found.kode_tiket,
+          tierName: found.kategori,
+          eventName: found.nama_acara,
+        };
+      }
+    }
+
+    try {
+      await GateScanLog.create({
+        eventId,
+        kodeInput: clean,
+        kodeTiket: found?.kode_tiket ?? null,
+        kategori: found?.kategori ?? null,
+        hasil: result.status,
+        idPetugas: meta.idPetugas ?? null,
+        sumber: meta.source ?? null,
+      });
+    } catch (err) {
+      console.error('Gagal mencatat GATE_SCAN_LOG:', err.message);
+    }
+
+    return result;
   }
 
   /**

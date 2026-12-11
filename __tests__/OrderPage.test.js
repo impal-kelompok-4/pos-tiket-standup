@@ -1,35 +1,47 @@
-/**
- * ============================================================================
- * MODUL          : OrderPage.test.js
- * REFERENSI      : DPPL-01 Bab 2.3 & SKPL KF-03, KF-04
- * PENGEMBANG     : Ryan Akeyla Novianto Widodo - 103112400081 (Testing QA Lead)
- * DESKRIPSI      : Pengujian unit dan render antarmuka Pemesanan Mandiri Online
- *                  Mobile-First (Banner Acara Stand-Up Comedy, pemilihan tier tiket,
- *                  stepper kuantitas tiket, pembatasan kuota maksimal 4 tiket,
- *                  dan sticky checkout bar) dengan mock API tickets dan navigation.
- * ============================================================================
- */
-
 import '@testing-library/jest-dom';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import OrderPage from '@/app/order/page';
 
 const mockPush = jest.fn();
+const mockReplace = jest.fn();
 jest.mock('next/navigation', () => ({
   useRouter: () => ({
     push: mockPush,
-    replace: jest.fn(),
+    replace: mockReplace,
     prefetch: jest.fn(),
     back: jest.fn(),
   }),
 }));
 
-describe('OrderPage Component - Pemesanan Mandiri Online Mobile-First', () => {
-  const mockTickets = [
-    { id: 1, tier: 'Early Bird', harga: 50000, sisa_kuota: 0 },
-    { id: 2, tier: 'Batch 1', harga: 75000, sisa_kuota: 120 },
-    { id: 3, tier: 'Batch 2', harga: 100000, sisa_kuota: 80 },
-    { id: 4, tier: 'VIP', harga: 150000, sisa_kuota: 25 },
+describe('OrderPage Component - Pemesanan Mandiri Online', () => {
+  const mockEvents = [
+    {
+      id: 1,
+      namaAcara: 'Ceritane Ruwet. - Purwokerto Tour',
+      tanggalAcara: '05/04/2027',
+      jamMulai: '19.00',
+      lokasi: 'Purwokerto',
+      isEventActive: true,
+    },
+    {
+      id: 2,
+      namaAcara: 'DPR MERAKYAT',
+      tanggalAcara: '12/06/2027',
+      jamMulai: '20.00',
+      lokasi: 'Banyumas',
+      isEventActive: true,
+    },
+  ];
+
+  const mockTicketsEvent1 = [
+    { id: 2, event_id: 1, tier: 'Regular', harga: 75000, total_kuota: 150, sisa_kuota: 120 },
+    { id: 4, event_id: 1, tier: 'VIP', harga: 150000, total_kuota: 50, sisa_kuota: 25 },
+    { id: 5, event_id: 1, tier: 'VVIP', harga: 250000, total_kuota: 20, sisa_kuota: 0 },
+  ];
+
+  const mockTicketsEvent2 = [
+    { id: 10, event_id: 2, tier: 'Regular', harga: 50000, total_kuota: 100, sisa_kuota: 100 },
+    { id: 11, event_id: 2, tier: 'VIP', harga: 0, total_kuota: 0, sisa_kuota: 0 },
   ];
 
   beforeEach(() => {
@@ -38,11 +50,30 @@ describe('OrderPage Component - Pemesanan Mandiri Online Mobile-First', () => {
 
     global.fetch = jest.fn((url) => {
       const urlStr = String(url);
+      if (urlStr.includes('/api/event')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              success: true,
+              data: mockEvents[0],
+              events: mockEvents,
+            }),
+        });
+      }
+      if (urlStr.includes('/api/tickets?eventId=2')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ success: true, data: mockTicketsEvent2 }),
+        });
+      }
       if (urlStr.includes('/api/tickets')) {
         return Promise.resolve({
           ok: true,
           status: 200,
-          json: () => Promise.resolve({ success: true, data: mockTickets }),
+          json: () => Promise.resolve({ success: true, data: mockTicketsEvent1 }),
         });
       }
       return Promise.resolve({
@@ -58,116 +89,101 @@ describe('OrderPage Component - Pemesanan Mandiri Online Mobile-First', () => {
     sessionStorage.clear();
   });
 
-  it('harus merender banner acara Stand-Up Comedy Night dan informasi pertunjukan', async () => {
+  it('harus merender header Order, info acara terpilih, dan tanpa tab Early Bird / Batch 1 / Batch 2', async () => {
     render(<OrderPage />);
 
-    // Tunggu komponen selesai memuat data dari API
     await waitFor(() => {
-      expect(screen.getByText('Batch 1')).toBeInTheDocument();
+      expect(screen.getByText('Regular')).toBeInTheDocument();
     });
 
-    // Periksa badge dan judul acara pada banner Hero Navy (#0F172A)
-    expect(screen.getByText(/STAND-UP COMEDY NIGHT/i)).toBeInTheDocument();
-    expect(screen.getByText(/Panggung Ketawa: Spesial Purwokerto/i)).toBeInTheDocument();
-
-    // Periksa rincian tanggal, jam, dan lokasi acara
-    expect(screen.getByText(/Sabtu, 24 Okt 2026/i)).toBeInTheDocument();
-    expect(screen.getByText(/16\.00 WIB/i)).toBeInTheDocument();
-    expect(screen.getByText(/Gedung Serbaguna, Purwokerto/i)).toBeInTheDocument();
-
-    // Periksa indikator langkah pemesanan
-    expect(screen.getByText(/Langkah 1 dari 4/i)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 1, name: /Order/i })).toBeInTheDocument();
+    expect(screen.getByText(/Langkah 1 dari 5/i)).toBeInTheDocument();
     expect(screen.getByText(/Pilih Tiket/i)).toBeInTheDocument();
+    expect(screen.getByText(/Acara Terpilih/i)).toBeInTheDocument();
+
+    // Tab Early Bird / Batch 1 / Batch 2 sudah dihapus
+    expect(screen.queryByRole('tablist')).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Early Bird$/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Batch 1$/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Batch 2$/i)).not.toBeInTheDocument();
+
+    // Nama jenis tiket tampil 1 kali pada kartu (tidak terduplikasi di sisi kanan)
+    expect(screen.getAllByText('Regular')).toHaveLength(1);
+    expect(screen.getAllByText('VIP')).toHaveLength(1);
+    expect(screen.getAllByText('VVIP')).toHaveLength(1);
   });
 
-  it('harus memuat dan menampilkan tier tiket (Batch 1, Batch 2, VIP, dan Early Bird) dengan status ketersediaan', async () => {
+  it('harus memuat dan menampilkan tier tiket dengan status Available dan Sold Out', async () => {
     render(<OrderPage />);
 
-    // Tunggu data tiket selesai dimuat
     await waitFor(() => {
-      expect(screen.getByText('Batch 1')).toBeInTheDocument();
-      expect(screen.getByText('Batch 2')).toBeInTheDocument();
       expect(screen.getByText('VIP')).toBeInTheDocument();
     });
 
-    // Periksa label sisa kuota
     expect(screen.getByText(/Sisa 120/i)).toBeInTheDocument();
-    expect(screen.getByText(/Sisa 80/i)).toBeInTheDocument();
     expect(screen.getByText(/Sisa 25/i)).toBeInTheDocument();
-
-    // Periksa badge habis dan label Sold Out untuk Early Bird
-    expect(screen.getByText('Early Bird')).toBeInTheDocument();
-    expect(screen.getByText(/Habis/i)).toBeInTheDocument();
     expect(screen.getByText(/Sold Out/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/Available/i).length).toBe(2);
   });
 
   it('harus mengoperasikan stepper kuantitas tiket dan membatasi maksimal 4 tiket per tier', async () => {
     render(<OrderPage />);
 
     await waitFor(() => {
-      expect(screen.getByText('Batch 1')).toBeInTheDocument();
+      expect(screen.getByText('VIP')).toBeInTheDocument();
     });
 
-    // Awalnya tombol Lanjut ke Add-on dinonaktifkan
-    const continueBtn = screen.getByRole('button', { name: /Lanjut ke Add-on/i });
+    const continueBtn = screen.getByRole('button', { name: /^Next$/i });
     expect(continueBtn).toBeDisabled();
 
-    // Klik tombol '+ Pilih' pada Batch 1 (tiket pertama yang tersedia)
     const selectButtons = screen.getAllByRole('button', { name: /\+ Pilih/i });
     fireEvent.click(selectButtons[0]);
 
-    // Stepper kuantitas muncul dengan nilai 1
-    const incBatch1Btn = screen.getByRole('button', { name: /Tambah 1 Batch 1/i });
-    const decBatch1Btn = screen.getByRole('button', { name: /Kurangi 1 Batch 1/i });
-    expect(incBatch1Btn).toBeInTheDocument();
-    expect(decBatch1Btn).toBeInTheDocument();
+    const incRegularBtn = screen.getByRole('button', { name: /Tambah 1 Regular/i });
+    const decRegularBtn = screen.getByRole('button', { name: /Kurangi 1 Regular/i });
 
-    // Tambah kuantitas hingga batas maksimum 4 tiket
-    fireEvent.click(incBatch1Btn); // qty 2
-    fireEvent.click(incBatch1Btn); // qty 3
-    fireEvent.click(incBatch1Btn); // qty 4
-    expect(screen.getByText('4')).toBeInTheDocument();
+    fireEvent.click(incRegularBtn);
+    fireEvent.click(incRegularBtn);
+    fireEvent.click(incRegularBtn);
+    expect(incRegularBtn).toBeDisabled();
 
-    // Pada kuantitas 4, tombol tambah harus dinonaktifkan (aturan SKPL max 4)
-    expect(incBatch1Btn).toBeDisabled();
-
-    // Coba klik lagi, kuantitas tetap 4
-    fireEvent.click(incBatch1Btn);
-    expect(screen.getByText('4')).toBeInTheDocument();
-
-    // Periksa subtotal di bottom checkout bar (4 x Rp75.000 = Rp300.000)
-    expect(screen.getByText(/Total \(4 tiket\):/i)).toBeInTheDocument();
     expect(screen.getByText(/300\.000/)).toBeInTheDocument();
 
-    // Kurangi kuantitas 1 tiket
-    fireEvent.click(decBatch1Btn);
-    expect(screen.getByText('3')).toBeInTheDocument();
-    expect(screen.getByText(/Total \(3 tiket\):/i)).toBeInTheDocument();
+    fireEvent.click(decRegularBtn);
+    expect(screen.getByText(/225\.000/)).toBeInTheDocument();
   });
 
-  it('harus menyimpan data pemilihan tiket ke sessionStorage dan berpindah ke /order/addons', async () => {
+  it('harus menyimpan acara & tiket ke sessionStorage, mendukung ganti acara, dan menandai tiket Rp 0/kuota 0 sebagai Belum Tersedia', async () => {
     render(<OrderPage />);
 
     await waitFor(() => {
       expect(screen.getByText('VIP')).toBeInTheDocument();
     });
 
-    // Pilih tiket VIP (tombol ketiga yang berstatus + Pilih)
+    // Pilih tiket VIP pada Acara 1
     const selectButtons = screen.getAllByRole('button', { name: /\+ Pilih/i });
-    // selectButtons[2] adalah VIP karena Early Bird Sold Out
-    fireEvent.click(selectButtons[2]);
+    fireEvent.click(selectButtons[1]);
+    expect(screen.getByRole('button', { name: /^Next$/i })).not.toBeDisabled();
 
-    const continueBtn = screen.getByRole('button', { name: /Lanjut ke Add-on/i });
-    expect(continueBtn).not.toBeDisabled();
+    // Ganti acara ke Acara 2 (DPR MERAKYAT) -> keranjang lama di-reset & memuat tiket Acara 2
+    fireEvent.change(screen.getByLabelText(/Ganti acara/i), { target: { value: '2' } });
 
-    // Klik Lanjut ke Add-on
-    fireEvent.click(continueBtn);
+    await waitFor(() => {
+      expect(screen.getByText(/Belum Tersedia/i)).toBeInTheDocument();
+    });
 
-    // Pastikan router.push mengarah ke /order/addons
-    expect(mockPush).toHaveBeenCalledWith('/order/addons');
+    expect(mockReplace).toHaveBeenCalledWith('/order?eventId=2');
+    expect(screen.getByRole('button', { name: /^Next$/i })).toBeDisabled();
+    expect(screen.getByText(/Sisa 100/i)).toBeInTheDocument();
 
-    // Pastikan data tersimpan di sessionStorage
+    // Pilih tiket Regular Acara 2 dan lanjut ke /order/addons?eventId=2
+    fireEvent.click(screen.getByRole('button', { name: /\+ Pilih/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Next$/i }));
+
+    expect(mockPush).toHaveBeenCalledWith('/order/addons?eventId=2');
     const savedTickets = JSON.parse(sessionStorage.getItem('impal_order_tickets'));
-    expect(savedTickets).toEqual({ 4: 1 }); // VIP id is 4, qty 1
+    expect(savedTickets).toEqual({ 10: 1 });
+    const savedEvent = JSON.parse(sessionStorage.getItem('impal_order_event'));
+    expect(savedEvent.id).toBe(2);
   });
 });

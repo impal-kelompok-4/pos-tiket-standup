@@ -1,46 +1,101 @@
 /**
  * ============================================================================
- * MODUL          : Halaman Antarmuka Login (page.js)
- * REFERENSI      : DPPL-01 Bab 2.3 (Mockup UI Hal. 12) & SKPL KF-01
- * PENGEMBANG     : Keishin Naufa Alfaridzhi (103112400061) - UI/UX & Frontend Next.js
- * DESKRIPSI      : Boundary/View antarmuka Login sistem PoS Tiket Stand-Up Comedy
- *                  dengan validasi input, status interaktif, dan integrasi API autentikasi.
+ * MODUL          : Halaman Antarmuka Auth Login & Sign Up (src/app/login/page.js)
+ * REFERENSI      : Figma Web - Wireframe - Auth/Login (237:1575) & Sign up (237:1686)
+ * DESKRIPSI      : Halaman autentikasi terpadu dengan tab Login & Sign up,
+ *                  underline input fields, toggle visibilitas password, serta
+ *                  integrasi POST /api/auth/login dengan sesi cookie HttpOnly.
  * ============================================================================
  */
 
 'use client';
 
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+
+const SHOW_DEV_SHORTCUTS =
+  process.env.NODE_ENV !== 'production' ||
+  process.env.NEXT_PUBLIC_SHOW_DEV_SHORTCUTS === 'true';
 
 export default function LoginPage() {
-  const [username, setUsername] = useState('');
+  const router = useRouter();
+  const [mode, setMode] = useState('login'); // 'login' | 'signup'
+
+  // Login state
+  const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+
+  // Sign up state
+  const [firstName, setFirstName] = useState('');
+  const [lastName, setLastName] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const [agreeTos, setAgreeTos] = useState(false);
+
+  // Feedback & modal state
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
+  const [infoMessage, setInfoMessage] = useState('');
   const [successUser, setSuccessUser] = useState(null);
+  const [successOrigin, setSuccessOrigin] = useState('login');
+  const [showTermsModal, setShowTermsModal] = useState(false);
+  const [nextPath, setNextPath] = useState('');
 
-  const handleSubmit = async (e) => {
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const reason = params.get('reason');
+    const next = params.get('next');
+    if (next && next.startsWith('/') && !next.startsWith('//')) {
+      setNextPath(next);
+    }
+    if (reason === 'auth_required') {
+      setErrorMessage('Silakan login terlebih dahulu untuk mengakses halaman tersebut.');
+    } else if (reason === 'forbidden') {
+      setErrorMessage('Akses ditolak. Akun Anda tidak memiliki izin untuk membuka halaman tersebut.');
+    }
+  }, []);
+
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape' && showTermsModal) {
+        setShowTermsModal(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [showTermsModal]);
+
+  const saveSessionAndNotify = (userObj, origin = 'login') => {
+    try {
+      localStorage.setItem('tiket_user_session', JSON.stringify(userObj));
+    } catch {
+      // Ignore storage errors
+    }
+    setSuccessOrigin(origin);
+    setSuccessUser(userObj);
+  };
+
+  const handleLoginSubmit = async (e) => {
     e.preventDefault();
     setErrorMessage('');
+    setInfoMessage('');
     setSuccessUser(null);
 
-    if (!username.trim() || !password) {
-      setErrorMessage('Username dan kata sandi tidak boleh kosong.');
+    if (!identifier.trim() || !password) {
+      setErrorMessage('Email dan password tidak boleh kosong.');
       return;
     }
 
     setLoading(true);
-
     try {
       const response = await fetch('/api/auth/login', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          username: username.trim(),
+          username: identifier.trim(),
           password,
         }),
       });
@@ -50,216 +105,557 @@ export default function LoginPage() {
       if (!response.ok || !result.success) {
         setErrorMessage(result.message || 'Gagal masuk. Periksa kembali akun Anda.');
       } else {
-        setSuccessUser(result.data);
+        const loggedUser = {
+          id: result.data?.id ?? null,
+          name: result.data?.nama || result.data?.username || identifier.trim(),
+          nama: result.data?.nama || null,
+          username: result.data?.username || identifier.trim(),
+          role: result.data?.role || 'USER',
+        };
+        saveSessionAndNotify(loggedUser);
+        const target = resolvePostLoginPath(loggedUser.role, nextPath);
+        router.push(target);
       }
-    } catch (err) {
+    } catch {
       setErrorMessage('Koneksi server terganggu. Pastikan basis data MySQL aktif.');
     } finally {
       setLoading(false);
     }
   };
 
-  // Helper untuk mengisi cepat akun dummy saat pengujian / evaluasi dosen
-  const fillCredentials = (user, pass) => {
-    setUsername(user);
-    setPassword(pass);
+  const handleSignUpSubmit = async (e) => {
+    e.preventDefault();
     setErrorMessage('');
+    setInfoMessage('');
     setSuccessUser(null);
+
+    if (!firstName.trim() || !lastName.trim() || !identifier.trim() || !password) {
+      setErrorMessage('Mohon lengkapi nama, email, dan password.');
+      return;
+    }
+    if (!identifier.includes('@')) {
+      setErrorMessage('Format email tidak valid.');
+      return;
+    }
+    if (password.length < 6) {
+      setErrorMessage('Password minimal 6 karakter.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setErrorMessage('Konfirmasi password tidak cocok.');
+      return;
+    }
+    if (!agreeTos) {
+      setErrorMessage('Anda harus menyetujui syarat dan ketentuan terlebih dahulu.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const response = await fetch('/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          nama: `${firstName.trim()} ${lastName.trim()}`,
+          email: identifier.trim(),
+          password,
+        }),
+      });
+      const result = await response.json();
+
+      if (!response.ok || !result.success) {
+        setErrorMessage(result.message || 'Gagal membuat akun. Coba lagi.');
+        return;
+      }
+
+      const newUser = {
+        id: result.data?.id ?? null,
+        name: result.data?.nama || `${firstName.trim()} ${lastName.trim()}`,
+        nama: result.data?.nama || `${firstName.trim()} ${lastName.trim()}`,
+        username: result.data?.username || identifier.trim().toLowerCase(),
+        role: result.data?.role || 'customer',
+      };
+      saveSessionAndNotify(newUser, 'signup');
+    } catch {
+      setErrorMessage('Koneksi server terganggu. Pastikan basis data MySQL aktif.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Shortcut pengisian akun sesuai role khusus tahap development (Figma 256:3647)
+  const handleDevShortcut = (roleKey) => {
+    if (!SHOW_DEV_SHORTCUTS) return;
+    setMode('login');
+    setErrorMessage('');
+    setInfoMessage('');
+    setSuccessUser(null);
+
+    if (roleKey === 'user') {
+      setIdentifier('user_demo@tiket.local');
+      setPassword('user123');
+      setInfoMessage('Akun User terisi. Klik Login untuk masuk.');
+      return;
+    }
+
+    if (roleKey === 'gate') {
+      setIdentifier('petugas_gate1');
+      setPassword('gate123');
+      setInfoMessage('Akun Petugas Gate terisi. Klik Login untuk masuk.');
+      return;
+    }
+
+    if (roleKey === 'kasir') {
+      setIdentifier('kasir_pos01');
+      setPassword('kasir123');
+      setInfoMessage('Akun Kasir PoS terisi. Klik Login untuk masuk.');
+      return;
+    }
+
+    if (roleKey === 'admin') {
+      setIdentifier('admin_utama');
+      setPassword('admin123');
+      setInfoMessage('Akun Admin terisi. Klik Login untuk masuk.');
+    }
+  };
+
+  const getRoleDestination = (role) => {
+    const r = String(role || '').toUpperCase();
+    if (r.includes('ADMIN')) return { href: '/admin', label: 'Buka Dashboard Admin' };
+    if (r.includes('KASIR')) return { href: '/pos', label: 'Buka Kasir PoS' };
+    if (r.includes('GATE')) return { href: '/gate', label: 'Buka Gate Scanner' };
+    return { href: '/order', label: 'Mulai Pesan Tiket' };
+  };
+
+  const resolvePostLoginPath = (role, requestedNext) => {
+    const r = String(role || '').trim().toLowerCase();
+    if (requestedNext && requestedNext.startsWith('/') && !requestedNext.startsWith('//')) {
+      const canAccessRequested =
+        (requestedNext.startsWith('/admin') && r === 'admin') ||
+        (requestedNext.startsWith('/pos') && (r === 'admin' || r === 'kasir')) ||
+        (requestedNext.startsWith('/gate') && (r === 'admin' || r === 'gate')) ||
+        (!requestedNext.startsWith('/admin') &&
+          !requestedNext.startsWith('/pos') &&
+          !requestedNext.startsWith('/gate'));
+      if (canAccessRequested) {
+        return requestedNext;
+      }
+    }
+    return getRoleDestination(role).href;
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col justify-center items-center px-4 py-8 sm:py-12 font-sans">
-      {/* Container Kartu Login */}
-      <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-sm p-6 sm:p-8">
-        
-        {/* Header Branding PoS Stand-Up Comedy */}
-        <div className="text-center mb-8">
-          <div className="inline-flex items-center justify-center gap-2 mb-3">
-            <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-sm">
-              <svg
-                className="w-5 h-5"
-                fill="none"
-                viewBox="0 0 24 24"
-                stroke="currentColor"
-                strokeWidth="2.2"
-                aria-hidden="true"
-              >
-                <rect x="3" y="6" width="18" height="12" rx="2" stroke="currentColor" strokeWidth="2" fill="none" />
-                <circle cx="3" cy="12" r="2" fill="#2563EB" stroke="currentColor" strokeWidth="1.5" />
-                <circle cx="21" cy="12" r="2" fill="#2563EB" stroke="currentColor" strokeWidth="1.5" />
-                <line x1="12" y1="8" x2="12" y2="16" stroke="currentColor" strokeWidth="1.5" strokeDasharray="2 2" />
-              </svg>
-            </div>
-            <span className="text-2xl font-bold tracking-tight text-slate-900">
-              Tiket<span className="text-blue-600">.</span>
-            </span>
-          </div>
-
-          <h1 className="text-xl font-bold tracking-tight text-slate-900">
-            Stand-Up Comedy PoS
-          </h1>
-          <p className="text-sm text-slate-600 mt-1">
-            Sistem Kasir &amp; Manajemen Tiket (Kelompok 4 ImPal)
-          </p>
-        </div>
-
-        {/* Notifikasi Sukses */}
-        {successUser && (
-          <div className="mb-6 p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-sm">
-            <div className="flex items-center gap-2 font-semibold text-emerald-800">
-              <svg className="w-5 h-5 text-emerald-600 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-                <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-              </svg>
-              <span>Login Berhasil!</span>
-            </div>
-            <p className="mt-1 text-emerald-800">
-              Selamat datang, <strong className="font-bold text-slate-900">{successUser.username}</strong>!
-            </p>
-            <div className="mt-2 text-xs inline-block uppercase tracking-wider font-bold px-2.5 py-0.5 rounded-md bg-emerald-100 text-emerald-800 border border-emerald-300">
-              Role: {successUser.role}
-            </div>
-          </div>
-        )}
-
-        {/* Notifikasi Gagal */}
-        {errorMessage && (
-          <div className="mb-6 p-4 rounded-xl bg-red-50 border border-red-200 text-red-800 text-sm flex items-start gap-2.5">
-            <svg className="w-5 h-5 text-red-600 shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-              <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-            </svg>
-            <span className="leading-relaxed">{errorMessage}</span>
-          </div>
-        )}
-
-        {/* Form Login */}
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div>
-            <label
-              htmlFor="username"
-              className="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1.5"
-            >
-              Username
-            </label>
-            <input
-              id="username"
-              type="text"
-              autoComplete="username"
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              placeholder="Masukkan username kasir / admin"
-              className="w-full h-11 px-4 bg-slate-50 border border-slate-200 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-transparent focus:bg-white transition-all disabled:bg-slate-100 disabled:text-slate-400"
-              disabled={loading}
-            />
-          </div>
-
-          <div>
-            <div className="flex justify-between items-center mb-1.5">
-              <label
-                htmlFor="password"
-                className="block text-xs font-semibold uppercase tracking-wider text-slate-700"
-              >
-                Password
-              </label>
-              <button
-                type="button"
-                onClick={() => setShowPassword(!showPassword)}
-                className="text-xs font-medium text-slate-600 hover:text-blue-600 transition-colors focus:outline-none focus:ring-2 focus:ring-blue-600 rounded px-1"
-              >
-                {showPassword ? 'Sembunyikan' : 'Tampilkan'}
-              </button>
-            </div>
-            <input
-              id="password"
-              type={showPassword ? 'text' : 'password'}
-              autoComplete="current-password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Masukkan kata sandi"
-              className="w-full h-11 px-4 bg-slate-50 border border-slate-200 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-transparent focus:bg-white transition-all disabled:bg-slate-100 disabled:text-slate-400"
-              disabled={loading}
-            />
-          </div>
-
-          <button
-            type="submit"
-            disabled={loading}
-            className="w-full h-12 mt-2 px-4 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white font-bold rounded-xl shadow-sm transition-all flex items-center justify-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-blue-600 focus:ring-offset-2"
-          >
-            {loading ? (
-              <>
-                <svg
-                  className="animate-spin h-5 w-5 text-white"
-                  xmlns="http://www.w3.org/2000/svg"
-                  fill="none"
-                  viewBox="0 0 24 24"
-                >
-                  <circle
-                    className="opacity-25"
-                    cx="12"
-                    cy="12"
-                    r="10"
-                    stroke="currentColor"
-                    strokeWidth="4"
-                  />
-                  <path
-                    className="opacity-75"
-                    fill="currentColor"
-                    d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                  />
-                </svg>
-                <span>Memvalidasi...</span>
-              </>
-            ) : (
-              <span>Masuk ke Sistem</span>
-            )}
-          </button>
-        </form>
-
-        {/* Shortcut Akun Cepat Pengujian (Testing / Demo Tugas 6 ImPal) */}
-        <div className="mt-8 pt-6 border-t border-slate-200">
-          <p className="text-xs text-slate-600 text-center mb-3">
-            Akun Demo Pengujian (Data Seeding Tugas 5):
-          </p>
-          <div className="grid grid-cols-3 gap-2">
-            <button
-              type="button"
-              onClick={() => fillCredentials('kasir_pos01', 'kasir123')}
-              className="py-2 px-2 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 text-slate-700 hover:text-blue-700 text-xs font-medium rounded-lg border border-slate-200 transition-all text-center focus:outline-none focus:ring-2 focus:ring-blue-600"
-            >
-              Kasir PoS
-            </button>
-            <button
-              type="button"
-              onClick={() => fillCredentials('admin_utama', 'admin123')}
-              className="py-2 px-2 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 text-slate-700 hover:text-blue-700 text-xs font-medium rounded-lg border border-slate-200 transition-all text-center focus:outline-none focus:ring-2 focus:ring-blue-600"
-            >
-              Admin
-            </button>
-            <button
-              type="button"
-              onClick={() => fillCredentials('petugas_gate1', 'gate123')}
-              className="py-2 px-2 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 text-slate-700 hover:text-blue-700 text-xs font-medium rounded-lg border border-slate-200 transition-all text-center focus:outline-none focus:ring-2 focus:ring-blue-600"
-            >
-              Gate
-            </button>
-          </div>
-        </div>
-
-        <div className="mt-5 text-center">
-          <Link
-            href="/"
-            className="text-xs font-medium text-slate-600 hover:text-blue-600 transition-colors inline-flex items-center gap-1 focus:outline-none focus:ring-2 focus:ring-blue-600 rounded px-1.5 py-0.5"
-          >
-            <span>&larr; Kembali ke Beranda</span>
+    <div className="min-h-screen bg-[#f8fafc] flex items-center justify-center p-4 sm:p-6">
+      <div className="w-full max-w-[1440px] min-h-[calc(100vh-2rem)] sm:min-h-[820px] bg-white rounded-[8px] flex flex-col items-center justify-center px-5 py-10 sm:px-8">
+        {/* Heading (Figma 237:1578) */}
+        <h1 className="flex flex-wrap items-center justify-center gap-2 text-xl sm:text-[24px] leading-normal text-center mb-12 sm:mb-16">
+          <span className="font-medium text-[#09090b]">Login/Sign up</span>
+          <span className="font-normal text-[#52525c]">untuk Menggunakan</span>
+          <Link href="/" className="font-medium text-[#09090b] hover:underline">
+            Tiket.
           </Link>
-        </div>
+        </h1>
 
+        {/* Auth Form Container (400px wide on desktop per Figma 237:1582) */}
+        <div className="w-full max-w-[400px] flex flex-col gap-8">
+          {/* Tabs: Login | Sign up */}
+          <div
+            role="tablist"
+            aria-label="Mode autentikasi"
+            className="flex items-center justify-center gap-8 text-base"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'login'}
+              onClick={() => {
+                setMode('login');
+                setErrorMessage('');
+                setInfoMessage('');
+              }}
+              className={`min-h-[44px] px-2 cursor-pointer transition-colors ${
+                mode === 'login'
+                  ? 'font-medium text-[#27272a] underline underline-offset-4'
+                  : 'font-normal text-[#71717a] hover:text-[#27272a]'
+              }`}
+            >
+              Login
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'signup'}
+              onClick={() => {
+                setMode('signup');
+                setErrorMessage('');
+                setInfoMessage('');
+              }}
+              className={`min-h-[44px] px-2 cursor-pointer transition-colors ${
+                mode === 'signup'
+                  ? 'font-medium text-[#27272a] underline underline-offset-4'
+                  : 'font-normal text-[#71717a] hover:text-[#27272a]'
+              }`}
+            >
+              Sign up
+            </button>
+          </div>
+
+          {/* Alerts */}
+          {successUser && (
+            <div
+              role="status"
+              className="p-4 rounded-xl bg-[#dcfce7] border border-emerald-200 text-emerald-900 text-sm space-y-2"
+            >
+              <p className="font-semibold">
+                {successOrigin === 'signup' ? 'Akun berhasil dibuat' : 'Login berhasil'} sebagai {successUser.username} ({successUser.role}).
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Link
+                  href={getRoleDestination(successUser.role).href}
+                  className="inline-flex items-center px-3 py-1.5 rounded-lg bg-[#09090b] text-white text-xs font-medium hover:bg-zinc-800"
+                >
+                  {getRoleDestination(successUser.role).label}
+                </Link>
+                <Link
+                  href="/"
+                  className="inline-flex items-center px-3 py-1.5 rounded-lg bg-white border border-emerald-300 text-emerald-900 text-xs font-medium hover:bg-emerald-50"
+                >
+                  Ke Beranda
+                </Link>
+              </div>
+            </div>
+          )}
+
+          {errorMessage && (
+            <div
+              role="alert"
+              className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-sm"
+            >
+              {errorMessage}
+            </div>
+          )}
+
+          {infoMessage && !errorMessage && !successUser && (
+            <div
+              role="status"
+              className="p-3.5 rounded-xl bg-[#faf5ff] border border-purple-200 text-[#52525c] text-xs"
+            >
+              {infoMessage}
+            </div>
+          )}
+
+          {/* Form */}
+          <form
+            onSubmit={mode === 'login' ? handleLoginSubmit : handleSignUpSubmit}
+            className="flex flex-col gap-8"
+          >
+            <div className="flex flex-col gap-4">
+              {/* Sign Up First & Last Name */}
+              {mode === 'signup' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 sm:gap-8">
+                  <div className="flex flex-col gap-2">
+                    <label
+                      htmlFor="first-name"
+                      className="text-xs text-[#71717a] tracking-[-0.02em]"
+                    >
+                      First Name
+                    </label>
+                    <input
+                      id="first-name"
+                      type="text"
+                      value={firstName}
+                      onChange={(e) => setFirstName(e.target.value)}
+                      placeholder="Nama depan"
+                      className="w-full pb-3 border-b border-black/40 text-base text-[#09090b] placeholder:text-[#a1a1aa] focus:border-[#9810fa] focus:outline-none bg-transparent"
+                      disabled={loading}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-2">
+                    <label
+                      htmlFor="last-name"
+                      className="text-xs text-[#71717a] tracking-[-0.02em]"
+                    >
+                      Last Name
+                    </label>
+                    <input
+                      id="last-name"
+                      type="text"
+                      value={lastName}
+                      onChange={(e) => setLastName(e.target.value)}
+                      placeholder="Nama belakang"
+                      className="w-full pb-3 border-b border-black/40 text-base text-[#09090b] placeholder:text-[#a1a1aa] focus:border-[#9810fa] focus:outline-none bg-transparent"
+                      disabled={loading}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Email / Username */}
+              <div className="flex flex-col gap-2">
+                <label
+                  htmlFor="email"
+                  className="text-xs text-[#71717a] tracking-[-0.02em]"
+                >
+                  Email
+                </label>
+                <div className="flex items-center gap-6 pb-3 border-b border-black/40 focus-within:border-[#9810fa]">
+                  <img
+                    src="/figma/3065a.svg"
+                    alt=""
+                    aria-hidden="true"
+                    className="w-5 h-4 shrink-0"
+                  />
+                  <input
+                    id="email"
+                    type="text"
+                    autoComplete="username"
+                    value={identifier}
+                    onChange={(e) => setIdentifier(e.target.value)}
+                    placeholder="email@example.com"
+                    className="w-full text-base text-[#09090b] placeholder:text-[#a1a1aa] focus:outline-none bg-transparent"
+                    disabled={loading}
+                  />
+                </div>
+              </div>
+
+              {/* Password */}
+              <div className="flex flex-col gap-2">
+                <label
+                  htmlFor="password"
+                  className="text-xs text-[#71717a] tracking-[-0.02em]"
+                >
+                  Password
+                </label>
+                <div className="flex items-center gap-6 pb-3 border-b border-black/40 focus-within:border-[#9810fa]">
+                  <img
+                    src="/figma/7a776.svg"
+                    alt=""
+                    aria-hidden="true"
+                    className="w-4 h-[21px] shrink-0"
+                  />
+                  <input
+                    id="password"
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="********"
+                    className="w-full text-base text-[#09090b] placeholder:text-[#a1a1aa] focus:outline-none bg-transparent"
+                    disabled={loading}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((v) => !v)}
+                    aria-label={showPassword ? 'Sembunyikan password' : 'Tampilkan password'}
+                    className="shrink-0 p-1 rounded hover:bg-zinc-100 cursor-pointer"
+                  >
+                    <img
+                      src="/figma/4f898.svg"
+                      alt=""
+                      aria-hidden="true"
+                      className={`size-6 ${showPassword ? 'opacity-100' : 'opacity-70'}`}
+                    />
+                  </button>
+                </div>
+
+                {mode === 'login' && (
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setInfoMessage(
+                          'Hubungi admin panitia untuk reset kata sandi akun staf.'
+                        )
+                      }
+                      className="text-sm sm:text-base text-[#09090b] underline underline-offset-2 hover:text-[#52525c] cursor-pointer"
+                    >
+                      Forgot Password?
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Confirm Password (Sign Up) */}
+              {mode === 'signup' && (
+                <div className="flex flex-col gap-2">
+                  <label
+                    htmlFor="confirm-password"
+                    className="text-xs text-[#71717a] tracking-[-0.02em]"
+                  >
+                    Confirm Password
+                  </label>
+                  <div className="flex items-center gap-6 pb-3 border-b border-black/40 focus-within:border-[#9810fa]">
+                    <img
+                      src="/figma/7a776.svg"
+                      alt=""
+                      aria-hidden="true"
+                      className="w-4 h-[21px] shrink-0"
+                    />
+                    <input
+                      id="confirm-password"
+                      type={showConfirmPassword ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="********"
+                      className="w-full text-base text-[#09090b] placeholder:text-[#a1a1aa] focus:outline-none bg-transparent"
+                      disabled={loading}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowConfirmPassword((v) => !v)}
+                      aria-label={
+                        showConfirmPassword
+                          ? 'Sembunyikan konfirmasi password'
+                          : 'Tampilkan konfirmasi password'
+                      }
+                      className="shrink-0 p-1 rounded hover:bg-zinc-100 cursor-pointer"
+                    >
+                      <img
+                        src="/figma/4f898.svg"
+                        alt=""
+                        aria-hidden="true"
+                        className={`size-6 ${showConfirmPassword ? 'opacity-100' : 'opacity-70'}`}
+                      />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Bottom Section: TOS + Submit + Switch + Demo */}
+            <div className="flex flex-col gap-6">
+              {mode === 'signup' && (
+                <label className="flex items-center gap-2.5 cursor-pointer text-sm text-[#52525c]">
+                  <input
+                    type="checkbox"
+                    checked={agreeTos}
+                    onChange={(e) => setAgreeTos(e.target.checked)}
+                    className="size-5 rounded border-[#d4d4d8] accent-[#9810fa] cursor-pointer"
+                  />
+                  <span>By checking this box you agree to the terms and policies</span>
+                </label>
+              )}
+
+              <p className="text-sm text-[#09090b] leading-5">
+                This page is protected by reCAPTCHA. By signing up you agreed to our{' '}
+                <button
+                  type="button"
+                  onClick={() => setShowTermsModal(true)}
+                  className="underline underline-offset-2 hover:text-[#52525c] cursor-pointer"
+                >
+                  Terms and Policies
+                </button>
+                .
+              </p>
+
+              <div className="flex flex-col gap-4 items-center">
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full min-h-[52px] px-4 py-3 bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] rounded-[8px] text-base font-medium text-[#09090b] transition-colors disabled:opacity-60 cursor-pointer"
+                >
+                  {loading
+                    ? 'Memvalidasi...'
+                    : mode === 'login'
+                    ? 'Login'
+                    : 'Sign up'}
+                </button>
+
+                <div className="flex items-center gap-1 text-sm sm:text-base">
+                  <span className="text-[#71717a]">
+                    {mode === 'login'
+                      ? "Don't have an account?"
+                      : 'Already have an account?'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode(mode === 'login' ? 'signup' : 'login');
+                      setErrorMessage('');
+                      setInfoMessage('');
+                    }}
+                    className="font-medium text-[#09090b] underline underline-offset-2 cursor-pointer"
+                  >
+                    {mode === 'login' ? 'Sign up' : 'Login'}
+                  </button>
+                </div>
+
+                {/* Dev Role Shortcuts (Figma 256:3647 - hanya tampil saat development) */}
+                {SHOW_DEV_SHORTCUTS && mode === 'login' && (
+                  <div className="w-full pt-2 flex flex-col items-center gap-2.5">
+                    <p className="text-base font-medium text-black">Demo</p>
+                    <div className="w-full grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => handleDevShortcut('user')}
+                        className="min-h-[50px] px-4 py-3 bg-[#e4e4e7] hover:bg-[#d4d4d8] rounded-[10px] text-base font-medium text-[#52525c] transition-colors cursor-pointer"
+                      >
+                        User
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDevShortcut('gate')}
+                        className="min-h-[50px] px-4 py-3 bg-[#e4e4e7] hover:bg-[#d4d4d8] rounded-[10px] text-base font-medium text-[#52525c] transition-colors cursor-pointer"
+                      >
+                        Gate
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDevShortcut('kasir')}
+                        className="min-h-[50px] px-4 py-3 bg-[#e4e4e7] hover:bg-[#d4d4d8] rounded-[10px] text-base font-medium text-[#52525c] transition-colors cursor-pointer"
+                      >
+                        Kasir
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDevShortcut('admin')}
+                        className="min-h-[50px] px-4 py-3 bg-[#e4e4e7] hover:bg-[#d4d4d8] rounded-[10px] text-base font-medium text-[#52525c] transition-colors cursor-pointer"
+                      >
+                        Admin
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </form>
+        </div>
       </div>
 
-      {/* Footer Info */}
-      <footer className="mt-8 text-center text-xs text-slate-500">
-        &copy; 2026 ImPal Kelompok 4 &bull; Sistem Pemesanan Tiket Stand-Up Comedy
-      </footer>
+      {/* Terms & Policies Modal */}
+      {showTermsModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="terms-modal-title"
+          className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4"
+          onClick={() => setShowTermsModal(false)}
+        >
+          <div
+            className="bg-white rounded-2xl border border-[#e4e4e7] max-w-md w-full p-6 space-y-4 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 id="terms-modal-title" className="text-lg font-bold text-[#09090b]">
+              Terms and Policies
+            </h2>
+            <p className="text-sm text-[#52525c] leading-relaxed">
+              Tiket yang sudah dibeli berlaku untuk satu kali check-in pada gerbang acara
+              Stand-Up Comedy Night. Data pemesan digunakan hanya untuk penerbitan
+              e-tiket QR dan verifikasi pintu masuk.
+            </p>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowTermsModal(false)}
+                className="min-h-[44px] px-5 py-2 bg-[#ffdf20] border border-[#fdc700] rounded-[8px] text-sm font-medium text-[#09090b] cursor-pointer"
+              >
+                Tutup
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

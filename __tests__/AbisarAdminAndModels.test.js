@@ -464,6 +464,32 @@ describe('Pengujian Model Helpers, Controllers, dan API Admin (PIC: Abisar Fathi
       expect(json.data.sisa_kuota).toBe(90);
     });
 
+    it('POST /api/tickets memperbarui kuota sekaligus harga tiket dan menolak harga negatif', async () => {
+      pool.execute.mockResolvedValueOnce([{ affectedRows: 1 }]);
+      const req = new Request('http://localhost/api/tickets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tierId: 2, sisa_kuota: 110, harga: 85000 }),
+      });
+      const res = await postTickets(req);
+      const json = await res.json();
+      expect(res.status).toBe(200);
+      expect(json.success).toBe(true);
+      expect(json.data).toEqual({ tierId: 2, sisa_kuota: 110, harga: 85000 });
+      expect(pool.execute).toHaveBeenCalledWith(
+        expect.stringContaining('UPDATE TIKET SET sisa_kuota = ?, harga = ? WHERE id = ?'),
+        [110, 85000, 2]
+      );
+
+      const reqNeg = new Request('http://localhost/api/tickets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tierId: 2, sisa_kuota: 100, harga: -5000 }),
+      });
+      const resNeg = await postTickets(reqNeg);
+      expect(resNeg.status).toBe(400);
+    });
+
     it('GET /api/addons mengembalikan katalog addon', async () => {
       pool.execute.mockResolvedValueOnce([
         [{ id: 1, nama_item: 'Popcorn', harga: 15000, stok: 50 }],

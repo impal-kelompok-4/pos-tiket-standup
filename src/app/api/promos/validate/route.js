@@ -15,6 +15,11 @@ export async function POST(request) {
   try {
     const body = await request.json();
     const { kode, subtotal } = body;
+    const rawEventId = body.eventId !== undefined ? body.eventId : body.event_id;
+    const eventId =
+      rawEventId !== undefined && rawEventId !== null && rawEventId !== '' && !Number.isNaN(Number(rawEventId))
+        ? Number(rawEventId)
+        : null;
 
     if (!kode || typeof kode !== 'string' || kode.trim() === '') {
       return NextResponse.json(
@@ -42,7 +47,10 @@ export async function POST(request) {
     }
 
     const promoController = new PromoController();
-    const result = await promoController.applyPromo(kode.trim(), subtotalNum);
+    const result =
+      eventId !== null
+        ? await promoController.applyPromo(kode.trim(), subtotalNum, eventId)
+        : await promoController.applyPromo(kode.trim(), subtotalNum);
 
     if (!result.valid) {
       return NextResponse.json(

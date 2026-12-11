@@ -178,6 +178,77 @@ export class TiketItem {
   }
 
   /**
+   * Mencari tiket beserta kategori dan acaranya (untuk validasi gate per acara)
+   * @param {string} hashOrCode
+   * @returns {Promise<{kode_tiket:string,status_kehadiran:string,waktu_checkin:*,kategori:string,event_id:number,nama_acara:string}|null>}
+   */
+  static async findWithEvent(hashOrCode) {
+    if (!hashOrCode) return null;
+    const clean = String(hashOrCode).trim();
+    const [rows] = await pool.execute(
+      `SELECT ti.kode_tiket, ti.status_kehadiran, ti.waktu_checkin,
+              t.tier AS kategori, t.event_id, ec.nama_acara
+       FROM TIKET_ITEM ti
+       JOIN TRANSAKSI_DETAIL td ON td.id_detail = ti.id_detail
+       JOIN TIKET t ON t.id = td.id_tiket
+       JOIN EVENT_CONFIG ec ON ec.id = t.event_id
+       WHERE ti.qr_code_hash = ? OR ti.kode_tiket = ?
+       LIMIT 1`,
+      [clean, clean]
+    );
+    return rows && rows.length > 0 ? rows[0] : null;
+  }
+
+  /**
+   * Mengambil seluruh e-tiket individual yang diterbitkan untuk nomor invoice tertentu
+   * @param {string} noInvoice
+   * @returns {Promise<TiketItem[]>}
+   */
+  static async findByInvoice(noInvoice) {
+    if (!noInvoice) return [];
+    const cleanInvoice = String(noInvoice).trim();
+
+    try {
+      const query = `
+        SELECT ti.kode_tiket, ti.id_detail, ti.qr_code_hash, ti.status_kehadiran, ti.waktu_checkin
+        FROM TIKET_ITEM ti
+        JOIN TRANSAKSI_DETAIL td ON ti.id_detail = td.id_detail
+        WHERE td.no_invoice = ?
+        ORDER BY ti.kode_tiket ASC
+      `;
+      const execResult = await pool.execute(query, [cleanInvoice]);
+      const rows = Array.isArray(execResult) ? execResult[0] : [];
+      if (!rows || !Array.isArray(rows)) {
+        return [];
+      }
+      return rows.map(
+        (r) =>
+          new TiketItem(
+            r.kode_tiket,
+            r.id_detail,
+            r.qr_code_hash,
+            r.status_kehadiran,
+            r.waktu_checkin
+          )
+      );
+    } catch (err) {
+      if (err.code === 'ECONNREFUSED' || err.message?.includes('ECONNREFUSED')) {
+        return [];
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Instance method untuk findByInvoice
+   * @param {string} noInvoice
+   * @returns {Promise<TiketItem[]>}
+   */
+  async findByInvoice(noInvoice) {
+    return TiketItem.findByInvoice(noInvoice);
+  }
+
+  /**
    * Memvalidasi hash QR, memastikan anti-double-checkin,
    * dan memperbarui status menjadi 'Checked-In' beserta timestamp waktu_checkin
    * @param {string} qrPayload

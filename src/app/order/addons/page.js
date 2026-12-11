@@ -1,11 +1,10 @@
 /**
  * ============================================================================
- * MODUL          : Pemesanan Mandiri Daring - Pemilihan Add-on (src/app/order/addons/page.js)
- * REFERENSI      : DPPL-01 Bab 2.3 & SKPL KF-03, KF-04 (Pemesanan Mandiri Penonton)
- * PENGEMBANG     : Keishin Naufa Alfaridzhi - 103112400061 (Lead UI/UX & Frontend)
- * DESKRIPSI      : Langkah 2 alur pemesanan tiket mandiri daring (mobile-first):
- *                  Katalog snack, minuman, dan merchandise resmi Stand-Up Comedy,
- *                  stepper kuantitas, tombol lewati, dan sticky bottom bar.
+ * MODUL          : Pemesanan Mandiri Daring - Langkah 2 Add-on (src/app/order/addons/page.js)
+ * REFERENSI      : Figma Web - Order/2 (238:2066) & SKPL KF-03, KF-04
+ * DESKRIPSI      : Langkah 2 dari 4 alur pemesanan tiket mandiri daring:
+ *                  Katalog produk Add-on dengan tombol + Add dan stepper,
+ *                  ringkasan tiket terpilih, subtotal, serta navigasi Prev/Next.
  * ============================================================================
  */
 
@@ -15,12 +14,10 @@ import { useState, useEffect, useMemo } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 
-function formatRupiah(number) {
+function formatAngka(number) {
   return new Intl.NumberFormat('id-ID', {
-    style: 'currency',
-    currency: 'IDR',
     maximumFractionDigits: 0,
-  }).format(number || 0);
+  }).format(Number(number) || 0);
 }
 
 export default function OrderAddonsPage() {
@@ -29,53 +26,65 @@ export default function OrderAddonsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
-  // Selected addon quantities: { [addonId]: quantity }
   const [selectedAddons, setSelectedAddons] = useState(() => {
     if (typeof window === 'undefined') return {};
     try {
       const saved = sessionStorage.getItem('impal_order_addons');
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (typeof parsed === 'object' && parsed !== null) {
-          return parsed;
-        }
+        if (typeof parsed === 'object' && parsed !== null) return parsed;
       }
     } catch {
-      // Abaikan
+      // Ignore
     }
     return {};
   });
 
-  // Simpan data tiket dari langkah 1
-  const [ticketSummary] = useState(() => {
-    if (typeof window === 'undefined') return { totalQty: 0, subtotal: 0 };
+  const [selectedTicketList] = useState(() => {
+    if (typeof window === 'undefined') return [];
     try {
-      const savedTicketData = sessionStorage.getItem('impal_order_tickets_data');
-      if (savedTicketData) {
-        const parsed = JSON.parse(savedTicketData);
-        if (Array.isArray(parsed)) {
-          const qty = parsed.reduce((n, t) => n + t.qty, 0);
-          const sub = parsed.reduce((n, t) => n + t.harga * t.qty, 0);
-          return { totalQty: qty, subtotal: sub };
-        }
-      }
+      const saved = sessionStorage.getItem('impal_order_tickets_data');
+      const parsed = saved ? JSON.parse(saved) : [];
+      return Array.isArray(parsed) ? parsed : [];
     } catch {
-      // Abaikan
+      return [];
     }
-    return { totalQty: 0, subtotal: 0 };
   });
 
-  // Muat data add-on dari API
+  const [selectedEvent] = useState(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const saved = sessionStorage.getItem('impal_order_event');
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
+
   useEffect(() => {
     let ignore = false;
-
     async function loadAddons() {
       try {
-        const res = await fetch('/api/addons');
+        let targetEventId =
+          selectedEvent?.id || selectedTicketList[0]?.event_id || null;
+        if (!targetEventId && typeof window !== 'undefined') {
+          const rawId = new URLSearchParams(window.location.search).get('eventId');
+          if (rawId && !Number.isNaN(Number(rawId))) {
+            targetEventId = Number(rawId);
+          }
+        }
+        const addonsUrl = targetEventId
+          ? `/api/addons?eventId=${encodeURIComponent(targetEventId)}`
+          : '/api/addons?activeEvent=true';
+        const res = await fetch(addonsUrl);
         const json = await res.json();
         if (!ignore) {
           if (json.success && Array.isArray(json.data)) {
-            setAddons(json.data);
+            // Sembunyikan add-on template default yang belum diatur Admin (harga 0 & stok 0)
+            const visibleAddons = json.data.filter(
+              (item) => !(Number(item.harga) <= 0 && Number(item.stok) <= 0)
+            );
+            setAddons(visibleAddons);
           } else {
             setError(json.message || 'Gagal memuat katalog add-on.');
           }
@@ -88,45 +97,41 @@ export default function OrderAddonsPage() {
         }
       }
     }
-
     loadAddons();
-
     return () => {
       ignore = true;
     };
-  }, []);
+  }, [selectedEvent?.id, selectedTicketList]);
 
-  // Update kuantitas add-on
   const handleUpdateQty = (addonId, delta, maxStock) => {
     setSelectedAddons((prev) => {
       const current = prev[addonId] || 0;
       const next = current + delta;
-
       if (next <= 0) {
         const copy = { ...prev };
         delete copy[addonId];
         return copy;
       }
-
-      if (next > maxStock) return prev;
-
-      return {
-        ...prev,
-        [addonId]: next,
-      };
+      if (next > Number(maxStock)) return prev;
+      return { ...prev, [addonId]: next };
     });
   };
 
-  // Kalkulasi total add-on
-  const { addonQty, addonSubtotal, selectedAddonList } = useMemo(() => {
-    let qty = 0;
+  const ticketSubtotal = useMemo(
+    () =>
+      selectedTicketList.reduce(
+        (sum, t) => sum + Number(t.harga) * Number(t.qty),
+        0
+      ),
+    [selectedTicketList]
+  );
+
+  const { addonSubtotal, selectedAddonList } = useMemo(() => {
     let sum = 0;
     const list = [];
-
     addons.forEach((a) => {
       const count = selectedAddons[a.id] || 0;
       if (count > 0) {
-        qty += count;
         sum += Number(a.harga) * count;
         list.push({
           id: a.id,
@@ -136,13 +141,15 @@ export default function OrderAddonsPage() {
         });
       }
     });
-
-    return { addonQty: qty, addonSubtotal: sum, selectedAddonList: list };
+    return { addonSubtotal: sum, selectedAddonList: list };
   }, [addons, selectedAddons]);
 
-  const grandSubtotal = ticketSummary.subtotal + addonSubtotal;
+  const grandSubtotal = ticketSubtotal + addonSubtotal;
 
-  // Lanjut ke Checkout
+  const backToOrderHref = selectedEvent?.id
+    ? `/order?eventId=${encodeURIComponent(selectedEvent.id)}`
+    : '/order';
+
   const handleProceedToCheckout = () => {
     try {
       sessionStorage.setItem('impal_order_addons', JSON.stringify(selectedAddons));
@@ -151,240 +158,232 @@ export default function OrderAddonsPage() {
         JSON.stringify(selectedAddonList)
       );
     } catch {
-      // Fallback
+      // Ignore
     }
-
-    router.push('/order/checkout');
-  };
-
-  // Lewati Add-on
-  const handleSkipAddons = () => {
-    try {
-      sessionStorage.removeItem('impal_order_addons');
-      sessionStorage.setItem('impal_order_addons_data', JSON.stringify([]));
-    } catch {
-      // Fallback
-    }
-
-    router.push('/order/checkout');
+    const checkoutUrl = selectedEvent?.id
+      ? `/order/checkout?eventId=${encodeURIComponent(selectedEvent.id)}`
+      : '/order/checkout';
+    router.push(checkoutUrl);
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col font-sans pb-28">
-      {/* Header Bar */}
-      <header className="bg-white border-b border-slate-200 px-4 py-3 sticky top-0 z-30 shadow-xs">
-        <div className="max-w-2xl mx-auto flex items-center justify-between">
+    <div className="min-h-screen bg-[#f4f4f5] text-[#18181b] flex flex-col items-center justify-center px-4 py-8 sm:py-12">
+      <div className="w-full max-w-[378px] flex flex-col gap-4">
+        {/* Top Row: < Back | Order */}
+        <div className="flex items-center justify-between w-full">
           <Link
-            href="/order"
-            className="flex items-center gap-2 text-slate-700 hover:text-slate-900 text-xs font-semibold"
+            href={backToOrderHref}
+            className="inline-flex items-center gap-1 min-h-[44px] pr-2 text-base font-medium text-[#52525c] hover:text-[#18181b] transition-colors"
           >
-            <svg
-              className="w-4 h-4"
-              fill="none"
-              viewBox="0 0 24 24"
-              stroke="currentColor"
-              strokeWidth="2.2"
-            >
-              <path strokeLinecap="round" strokeLinejoin="round" d="M10 19l-7-7m0 0l7-7m-7 7h18" />
-            </svg>
-            <span>Kembali ke Tiket</span>
+            <img
+              src="/figma/d9294.svg"
+              alt=""
+              aria-hidden="true"
+              className="size-6 shrink-0"
+            />
+            <span>Back</span>
           </Link>
-          <span className="font-extrabold text-slate-900 text-sm">
-            Tiket<span className="text-blue-600">.</span> Add-on
-          </span>
-          <button
-            type="button"
-            onClick={handleSkipAddons}
-            className="text-xs text-slate-500 hover:text-slate-800 font-medium"
-          >
-            Lewati
-          </button>
-        </div>
-      </header>
-
-      {/* Main Container */}
-      <main className="max-w-2xl w-full mx-auto p-4 sm:p-6 space-y-6">
-        {/* Step Indicator 2 of 4 */}
-        <div className="bg-white border border-slate-200 rounded-xl p-3 shadow-xs">
-          <div className="flex items-center justify-between text-xs font-bold mb-2">
-            <span className="text-blue-600">Langkah 2 dari 4</span>
-            <span className="text-slate-500">Camilan &amp; Merchandise</span>
-          </div>
-          <div className="w-full bg-slate-100 rounded-full h-1.5 overflow-hidden">
-            <div className="bg-blue-600 h-1.5 rounded-full w-2/4"></div>
-          </div>
+          <h1 className="text-[20px] font-bold text-[#18181b]">Order</h1>
         </div>
 
-        {/* Ringkasan Tiket Terpilih */}
-        <div className="p-4 rounded-xl bg-blue-50/70 border border-blue-200 flex items-center justify-between">
-          <div>
-            <span className="text-xs font-bold text-blue-900 block">
-              Tiket Terpilih
-            </span>
-            <span className="text-xs text-blue-700">
-              {ticketSummary.totalQty > 0
-                ? `${ticketSummary.totalQty} tiket (${formatRupiah(ticketSummary.subtotal)})`
-                : 'Belum ada tiket terpilih'}
-            </span>
+        {/* Main Card (Figma 238:2075) */}
+        <main className="bg-[#fafafa] border border-[#e4e4e7] rounded-[16px] p-6 shadow-[0_1px_1.5px_rgba(0,0,0,0.1)] flex flex-col gap-6">
+          {/* Progress Bar: Langkah 2 dari 5 */}
+          <div className="flex flex-col gap-2 w-full">
+            <span className="text-xs font-bold text-[#18181b]">Langkah 2 dari 5</span>
+            <div className="w-full h-2 bg-[#e4e4e7] rounded-full overflow-hidden">
+              <div className="h-full w-2/5 bg-[#ad46ff] rounded-full transition-all" />
+            </div>
           </div>
-          <Link
-            href="/order"
-            className="text-xs font-bold text-blue-600 hover:text-blue-800"
-          >
-            Ubah
-          </Link>
-        </div>
 
-        {/* Header Add-on */}
-        <div>
-          <h1 className="text-lg sm:text-xl font-extrabold text-slate-900">
-            Lengkapi Nontonmu
-          </h1>
-          <p className="text-xs sm:text-sm text-slate-500 mt-1">
-            Tambah camilan gurih, minuman segar, atau cinderamata resmi stand-up
-            comedy.
-          </p>
-        </div>
+          {/* Add-on Section */}
+          <section className="flex flex-col gap-3 w-full">
+            <h2 className="text-base font-bold text-[#18181b]">Add-on</h2>
 
-        {/* List Add-on */}
-        {loading ? (
-          <div className="py-12 text-center text-slate-400 text-xs sm:text-sm">
-            <div className="inline-block w-6 h-6 border-2 border-blue-600 border-t-transparent rounded-full animate-spin mb-2"></div>
-            <p>Memuat katalog add-on...</p>
-          </div>
-        ) : error ? (
-          <div className="p-4 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-xs">
-            <p className="font-semibold mb-1">Gagal memuat add-on:</p>
-            <p>{error}</p>
-          </div>
-        ) : addons.length === 0 ? (
-          <div className="p-8 text-center text-slate-400 text-xs sm:text-sm">
-            Katalog add-on sedang kosong. Silakan langsung ke checkout.
-          </div>
-        ) : (
-          <div className="space-y-3">
-            {addons.map((a) => {
-              const isSoldOut = Number(a.stok) <= 0;
-              const qty = selectedAddons[a.id] || 0;
-              const isSelected = qty > 0;
-              const isMax = qty >= Number(a.stok);
+            {loading ? (
+              <div className="py-10 text-center text-sm text-[#52525c]">
+                <div className="inline-block size-5 border-2 border-[#ad46ff] border-t-transparent rounded-full animate-spin mb-2" />
+                <p>Memuat katalog add-on...</p>
+              </div>
+            ) : error ? (
+              <div
+                role="alert"
+                className="p-4 rounded-[12px] bg-red-50 border border-red-200 text-red-700 text-xs"
+              >
+                {error}
+              </div>
+            ) : addons.length === 0 ? (
+              <div className="p-6 text-center rounded-[12px] bg-white border border-[#e4e4e7] text-sm text-[#52525c]">
+                Katalog add-on sedang kosong. Anda dapat langsung melanjutkan ke checkout.
+              </div>
+            ) : (
+              <div className="flex flex-col gap-3">
+                {addons.map((a) => {
+                  const isSoldOut = Number(a.stok) <= 0;
+                  const qty = selectedAddons[a.id] || 0;
+                  const isSelected = qty > 0;
+                  const isMax = qty >= Number(a.stok);
 
-              return (
-                <div
-                  key={a.id}
-                  className={`p-4 rounded-2xl border transition-all ${
-                    isSoldOut
-                      ? 'bg-slate-50/70 border-slate-200 opacity-60'
-                      : isSelected
-                      ? 'bg-blue-50/40 border-blue-500 shadow-xs ring-1 ring-blue-500'
-                      : 'bg-white border-slate-200 hover:border-slate-300'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex-1">
-                      <div className="flex items-center gap-2 mb-1">
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 border border-amber-200">
-                          ADD-ON
-                        </span>
+                  return (
+                    <div
+                      key={a.id}
+                      className={`rounded-[12px] px-[18px] py-4 border flex items-center justify-between gap-3 transition-all ${
+                        isSoldOut
+                          ? 'bg-[#fafafa] border-[#e4e4e7] opacity-60'
+                          : isSelected
+                          ? 'bg-white border-[#c27aff] shadow-[0_4px_4px_rgba(130,0,219,0.1)]'
+                          : 'bg-white border-[#e4e4e7] shadow-[0_1px_3px_rgba(0,0,0,0.1)]'
+                      }`}
+                    >
+                      <div className="flex flex-col gap-1.5 min-w-0">
+                        <p className="text-base font-medium text-[#9810fa] truncate">
+                          {a.nama_item}
+                        </p>
+                        <p className="text-base font-bold text-[#3f3f47]">
+                          Rp {formatAngka(a.harga)}
+                        </p>
+                      </div>
+
+                      <div className="shrink-0">
                         {isSoldOut ? (
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-rose-100 text-rose-700">
-                            Stok Habis
+                          <span className="px-2.5 py-1 rounded-[4px] bg-[#e4e4e7] text-xs font-medium text-[#52525c]">
+                            Habis
                           </span>
+                        ) : isSelected ? (
+                          <div className="inline-flex items-center">
+                            <button
+                              type="button"
+                              onClick={() => handleUpdateQty(a.id, -1, a.stok)}
+                              aria-label={`Kurangi 1 ${a.nama_item}`}
+                              className="size-8 bg-[#f4f4f5] hover:bg-[#e4e4e7] border border-[#e4e4e7] rounded-l-[4px] flex items-center justify-center cursor-pointer"
+                            >
+                              <img
+                                src="/figma/d6192.svg"
+                                alt=""
+                                aria-hidden="true"
+                                className="size-4"
+                              />
+                            </button>
+                            <span className="h-8 min-w-[30px] px-2 bg-[#e4e4e7] border-y border-[#e4e4e7] flex items-center justify-center text-sm font-medium text-[#3f3f47]">
+                              {qty}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={isMax}
+                              onClick={() => handleUpdateQty(a.id, 1, a.stok)}
+                              aria-label={`Tambah 1 ${a.nama_item}`}
+                              className="size-8 bg-[#f4f4f5] hover:bg-[#e4e4e7] border border-[#e4e4e7] rounded-r-[4px] flex items-center justify-center disabled:opacity-40 cursor-pointer"
+                            >
+                              <img
+                                src="/figma/cdc39.svg"
+                                alt=""
+                                aria-hidden="true"
+                                className="size-4"
+                              />
+                            </button>
+                          </div>
                         ) : (
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800">
-                            Stok {a.stok}
-                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateQty(a.id, 1, a.stok)}
+                            className="min-h-[36px] px-3 py-1.5 bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] rounded-[8px] inline-flex items-center gap-1 text-sm font-medium text-[#3f3f47] cursor-pointer"
+                          >
+                            <img
+                              src="/figma/cdc39.svg"
+                              alt=""
+                              aria-hidden="true"
+                              className="size-4"
+                            />
+                            <span>Add</span>
+                          </button>
                         )}
                       </div>
-
-                      <h3 className="font-bold text-slate-900 text-sm sm:text-base">
-                        {a.nama_item}
-                      </h3>
-
-                      <div className="text-base font-extrabold text-blue-600 mt-1">
-                        {formatRupiah(a.harga)}
-                      </div>
                     </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
 
-                    {/* Stepper Kuantitas */}
-                    <div className="shrink-0">
-                      {isSoldOut ? (
-                        <span className="text-xs font-medium text-slate-400 px-3 py-1.5 rounded-lg bg-slate-100 block">
-                          Habis
-                        </span>
-                      ) : qty > 0 ? (
-                        <div className="flex items-center border border-slate-300 rounded-xl bg-white overflow-hidden shadow-xs">
-                          <button
-                            type="button"
-                            onClick={() => handleUpdateQty(a.id, -1, a.stok)}
-                            className="w-10 h-10 flex items-center justify-center text-slate-700 hover:bg-slate-100 active:bg-slate-200 font-bold text-base"
-                            aria-label={`Kurangi 1 ${a.nama_item}`}
-                          >
-                            -
-                          </button>
-                          <span className="w-9 text-center text-sm font-bold text-slate-900">
-                            {qty}
-                          </span>
-                          <button
-                            type="button"
-                            disabled={isMax}
-                            onClick={() => handleUpdateQty(a.id, 1, a.stok)}
-                            className="w-10 h-10 flex items-center justify-center text-slate-700 hover:bg-slate-100 active:bg-slate-200 font-bold text-base disabled:opacity-30 disabled:cursor-not-allowed"
-                            aria-label={`Tambah 1 ${a.nama_item}`}
-                          >
-                            +
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => handleUpdateQty(a.id, 1, a.stok)}
-                          className="px-4 py-2 bg-blue-50 hover:bg-blue-600 hover:text-white text-blue-700 text-xs font-bold rounded-xl border border-blue-200 transition-colors shadow-xs"
-                        >
-                          + Tambah
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </main>
-
-      {/* Sticky Bottom Bar */}
-      <div className="fixed bottom-0 inset-x-0 bg-white border-t border-slate-200 p-4 shadow-lg z-40">
-        <div className="max-w-2xl mx-auto flex items-center justify-between gap-4">
-          <div>
-            <span className="text-xs text-slate-500 block">
-              Total Sementara:
-            </span>
-            <span className="text-lg sm:text-xl font-extrabold text-slate-900">
-              {formatRupiah(grandSubtotal)}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={handleSkipAddons}
-              className="px-4 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs sm:text-sm font-semibold rounded-xl transition-colors"
+          {/* Tiket Terpilih Box (Figma 238:2082) */}
+          <div className="bg-[#f3e8ff] border border-dashed border-[#d8b4fe] rounded-[8px] px-4 py-2.5 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              {selectedEvent?.namaAcara && (
+                <p className="text-[11px] font-semibold text-[#6b21a8] truncate">
+                  {selectedEvent.namaAcara}
+                </p>
+              )}
+              <p className="text-xs text-[#52525c]">Tiket terpilih:</p>
+              <p className="text-xs font-bold text-[#18181b]">
+                {selectedTicketList.length > 0
+                  ? selectedTicketList.map((t) => `${t.tier} (${t.qty})`).join(', ')
+                  : 'Belum ada tiket terpilih'}
+              </p>
+            </div>
+            <Link
+              href={backToOrderHref}
+              className="text-xs font-medium text-[#7f22fe] hover:underline shrink-0"
             >
-              Lewati
-            </button>
+              Ubah
+            </Link>
+          </div>
+
+          {/* Line Items & Subtotal */}
+          <div className="flex flex-col gap-2 w-full">
+            <div className="flex flex-col gap-1 items-end text-sm text-[#52525c]">
+              {selectedTicketList.map((t) => (
+                <div key={`t-${t.id}`} className="flex items-center gap-1.5">
+                  <span>{t.tier}</span>
+                  <span className="font-semibold text-[#18181b]">{t.qty}</span>
+                  <span>{formatAngka(t.harga)}</span>
+                </div>
+              ))}
+              {selectedAddonList.map((a) => (
+                <div key={`a-${a.id}`} className="flex items-center gap-1.5">
+                  <span className="truncate max-w-[180px]">{a.nama_item}</span>
+                  <span className="font-semibold text-[#18181b]">{a.qty}</span>
+                  <span>{formatAngka(a.harga)}</span>
+                </div>
+              ))}
+            </div>
+            <div className="flex items-center justify-between text-base pt-1">
+              <span className="text-[#52525c]">Subtotal:</span>
+              <span className="font-medium text-[#18181b]">
+                <span className="text-[#52525c] font-normal mr-1">Rp</span>
+                {formatAngka(grandSubtotal)}
+              </span>
+            </div>
+          </div>
+
+          {/* Prev & Next Buttons (Figma 238:2179) */}
+          <div className="flex items-center justify-between gap-3 w-full">
+            <Link
+              href={backToOrderHref}
+              className="min-w-[125px] min-h-[48px] px-4 py-3 bg-white hover:bg-zinc-50 border border-[#e4e4e7] rounded-[8px] inline-flex items-center justify-center gap-2 text-base font-medium text-[#18181b] transition-colors"
+            >
+              <img
+                src="/figma/52db2.svg"
+                alt=""
+                aria-hidden="true"
+                className="size-4 rotate-180"
+              />
+              <span>Prev</span>
+            </Link>
             <button
               type="button"
               onClick={handleProceedToCheckout}
-              className="px-6 py-3 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white text-xs sm:text-sm font-bold rounded-xl shadow-md transition-all flex items-center gap-2"
+              className="min-w-[135px] min-h-[48px] px-5 py-3 bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] rounded-[8px] inline-flex items-center justify-center gap-2 text-base font-medium text-[#09090b] transition-colors cursor-pointer"
             >
-              <span>Lanjut ke Checkout</span>
-              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
-                <path strokeLinecap="round" strokeLinejoin="round" d="M14 5l7 7m0 0l-7 7m7-7H3" />
-              </svg>
+              <span>Next</span>
+              <img
+                src="/figma/e96bb.svg"
+                alt=""
+                aria-hidden="true"
+                className="size-4"
+              />
             </button>
           </div>
-        </div>
+        </main>
       </div>
     </div>
   );

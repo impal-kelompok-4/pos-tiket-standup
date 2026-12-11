@@ -361,7 +361,7 @@ describe('Unit Testing PromoController (CLS-14 / KF-10, KF-12) - Ryan Akeyla (10
       expect(result.discount).toBe(20000);
       expect(result.promo.kode_promo).toBe('AKTIF20');
       expect(pool.execute).toHaveBeenCalledWith(
-        expect.stringContaining('SELECT kode_promo, nominal_potongan, kuota_promo, tanggal_kadaluarsa FROM PROMO WHERE kode_promo = ? LIMIT 1'),
+        expect.stringContaining('SELECT kode_promo, nominal_potongan, min_transaksi, kuota_promo, tanggal_kadaluarsa FROM PROMO WHERE kode_promo = ? LIMIT 1'),
         ['AKTIF20']
       );
     });

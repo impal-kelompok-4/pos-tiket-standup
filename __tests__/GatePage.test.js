@@ -1,200 +1,258 @@
-/**
- * ============================================================================
- * MODUL          : GatePage.test.js
- * REFERENSI      : DPPL-01 Bab 2.3 GATE-01 / SKPL KF-06, KF-07
- * PENGEMBANG     : Ryan Akeyla Novianto Widodo - 103112400081 (Testing QA Lead)
- * DESKRIPSI      : Pengujian unit dan render antarmuka Gate Scanner Check-in
- *                  (viewport pemindai kamera simulasi, input manual hash barcode,
- *                  tombol shortcut preset pengujian tiket sah/pakai/palsu,
- *                  kartu visual feedback 3 warna, dan akumulasi statistik).
- * ============================================================================
- */
-
 import '@testing-library/jest-dom';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import GatePage from '@/app/gate/page';
+
+const EVENTS = [
+  { id: 1, namaAcara: 'Ceritane Ruwet', isEventActive: true },
+  { id: 2, namaAcara: 'DPR MERAKYAT', isEventActive: true },
+];
+
+const HISTORY_ROWS = [
+  { id: 3, waktu: '2026-12-10T08:30:00', kodeTiket: 'TKT-C', kategori: 'VIP', hasil: 'USED' },
+  { id: 2, waktu: '2026-12-10T08:20:00', kodeTiket: 'TKT-A', kategori: 'Regular', hasil: 'VALID' },
+  { id: 1, waktu: '2026-12-10T08:10:00', kodeTiket: 'TKT-B', kategori: 'Regular', hasil: 'NOT_FOUND' },
+];
+
+function jsonResponse(body, status = 200) {
+  return Promise.resolve({ ok: status < 400, status, json: () => Promise.resolve(body) });
+}
+
+function mockGateFetch({ verify, history = [], summary } = {}) {
+  global.fetch = jest.fn((url) => {
+    const u = String(url);
+    if (u.startsWith('/api/event')) return jsonResponse({ success: true, events: EVENTS });
+    if (u.startsWith('/api/auth/me'))
+      return jsonResponse({ success: true, data: { username: 'petugas_gate1' } });
+    if (u.startsWith('/api/gate/history')) {
+      return jsonResponse({
+        success: true,
+        data: history,
+        summary: summary || {
+          totalTiket: 370,
+          checkedIn: 148,
+          totalScan: history.length,
+          berhasil: history.filter((r) => r.hasil === 'VALID').length,
+          ditolak: history.filter((r) => r.hasil !== 'VALID').length,
+        },
+      });
+    }
+    if (u === '/api/gate/verify') return verify ? verify() : jsonResponse({ success: true });
+    return jsonResponse({ success: true });
+  });
+}
+
+async function selectEvent(id = '1') {
+  const select = await screen.findByLabelText(/Acara yang berlangsung/i);
+  await waitFor(() => expect(within(select).getAllByRole('option').length).toBeGreaterThan(1));
+  fireEvent.change(select, { target: { value: id } });
+}
 
 describe('GatePage Component - Gate Scanner Check-in', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    sessionStorage.clear();
   });
 
   afterEach(() => {
     jest.restoreAllMocks();
   });
 
-  it('harus merender viewport pemindai, input QR hash manual, dan tombol preset pengujian dosen', () => {
+  it('mengunci input, kamera, dan demo sampai petugas memilih acara', async () => {
+    mockGateFetch();
     render(<GatePage />);
 
-    // Periksa header scanner dan breadcrumb sesuai revisi mockup
-    expect(screen.getByRole('heading', { level: 1, name: /Gate check-in/i })).toBeInTheDocument();
-    expect(screen.getByText(/Stand Up Comedy Night · Pintu masuk A/i)).toBeInTheDocument();
-    expect(screen.getByText(/Sistem terhubung/i)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 1, name: /Scanner Tiket/i })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: /Masukkan Kode Tiket/i })).toBeInTheDocument();
+    expect(screen.getByText(/Pindai QR Code Tiket/i)).toBeInTheDocument();
+    expect(screen.getByText(/Hasil Validasi Tiket/i)).toBeInTheDocument();
+    expect(screen.getByText(/Pengunjung Masuk/i)).toBeInTheDocument();
 
-    // Periksa viewport pemindai (viewfinder navy #0F172A)
-    expect(screen.getByText(/Kamera utama - Gate A/i)).toBeInTheDocument();
-    expect(screen.getByText(/Arahkan QR Code tiket ke dalam bingkai/i)).toBeInTheDocument();
-    expect(screen.getByText(/Pemindaian berjalan otomatis/i)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Ganti kamera/i })).toBeInTheDocument();
+    expect(screen.getByPlaceholderText(/STUP-042-01/i)).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Nyalakan Kamera/i })).toBeDisabled();
+    expect(screen.getByText(/\[1\] Tiket Sah \(200\)/i)).toBeDisabled();
 
-    // Periksa input manual kode tiket dan tombol Validasi
-    expect(screen.getByText(/Masukkan kode tiket secara manual/i)).toBeInTheDocument();
-    const qrInput = screen.getByPlaceholderText(/STUP-042-01/i);
-    const verifyBtn = screen.getByRole('button', { name: /(?:Validasi|Verifikasi)/i });
-    expect(qrInput).toBeInTheDocument();
-    expect(verifyBtn).toBeInTheDocument();
-    expect(verifyBtn).toHaveTextContent(/Validasi/i);
-    expect(verifyBtn).toBeDisabled(); // Disabled saat input kosong
-
-    // Periksa 3 tombol shortcut preset evaluasi
-    expect(screen.getByText(/\[1\] Tiket Sah \(200\)/i)).toBeInTheDocument();
-    expect(screen.getByText(/\[2\] Sudah Dipakai \(409\)/i)).toBeInTheDocument();
-    expect(screen.getByText(/\[3\] Tiket Palsu \(404\)/i)).toBeInTheDocument();
-
-    // Periksa kartu metrik counter pengunjung masuk
-    expect(screen.getByText(/Pengunjung masuk/i)).toBeInTheDocument();
-    expect(screen.getByText(/Gate A · Stand Up Comedy Night/i)).toBeInTheDocument();
-    expect(screen.getByText('148')).toBeInTheDocument();
-
-    // Periksa ketersediaan counter aksesibilitas
-    expect(screen.getByText(/Total Scan/i)).toBeInTheDocument();
-    expect(screen.getByText(/^Tiket Sah$/i)).toBeInTheDocument();
-    expect(screen.getByText(/^Ditolak$/i)).toBeInTheDocument();
-  });
-
-  it('harus memvalidasi tiket sah (200 OK) dan menampilkan kartu feedback visual hijau', async () => {
-    global.fetch = jest.fn(() =>
-      Promise.resolve({
-        ok: true,
-        status: 200,
-        json: () =>
-          Promise.resolve({
-            success: true,
-            message: 'Check-in berhasil! Selamat menikmati pertunjukan',
-            data: {
-              isValid: true,
-              ticketCode: 'TKT-BATCH1-003',
-            },
-          }),
-      })
+    await waitFor(() =>
+      expect(screen.getByText(/Pilih acara terlebih dahulu/i)).toBeInTheDocument()
     );
 
-    render(<GatePage />);
-
-    // Klik preset [1] Tiket Sah
-    const presetSahBtn = screen.getByText(/\[1\] Tiket Sah \(200\)/i);
-    fireEvent.click(presetSahBtn);
-
-    // Pastikan request POST dikirim ke /api/gate/verify
-    expect(global.fetch).toHaveBeenCalledWith('/api/gate/verify', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ qrPayload: 'QRHASH-3c4e5f6a-003' }),
-    });
-
-    // Tunggu kartu feedback hijau lembut muncul
-    await waitFor(() => {
-      expect(screen.getByRole('status')).toBeInTheDocument();
-      expect(
-        screen.getByRole('heading', { level: 3, name: /Tiket valid/i })
-      ).toBeInTheDocument();
-      expect(screen.getByText(/Silakan masuk\. Check-in berhasil\./i)).toBeInTheDocument();
-      expect(screen.getAllByText(/TKT-BATCH1-003/i).length).toBeGreaterThanOrEqual(1);
-      expect(
-        screen.getByText(/Check-in berhasil! Selamat menikmati pertunjukan/i)
-      ).toBeInTheDocument();
-    });
-
-    // Periksa counter Pengunjung masuk bertambah menjadi 149 (148 + 1)
-    expect(screen.getByText('149')).toBeInTheDocument();
-
-    // Periksa tabel riwayat check-in pada pemindaian terakhir
-    expect(screen.getByText(/Pemindaian terakhir/i)).toBeInTheDocument();
+    await selectEvent('1');
+    expect(screen.getByPlaceholderText(/STUP-042-01/i)).toBeEnabled();
+    expect(screen.getByRole('button', { name: /Nyalakan Kamera/i })).toBeEnabled();
   });
 
-  it('harus memvalidasi tiket yang sudah dipakai (409 Conflict) dan menampilkan kartu feedback merah', async () => {
-    global.fetch = jest.fn(() =>
-      Promise.resolve({
-        ok: false,
-        status: 409,
-        json: () =>
-          Promise.resolve({
+  it('menampilkan jumlah pengunjung nyata dan nama petugas dari server', async () => {
+    mockGateFetch();
+    render(<GatePage />);
+    await selectEvent('1');
+
+    await waitFor(() =>
+      expect(screen.getByLabelText(/Jumlah pengunjung masuk/i)).toHaveTextContent('148')
+    );
+    expect(screen.getByText(/dari 370 tiket terbit/i)).toBeInTheDocument();
+    expect(await screen.findByText('petugas_gate1')).toBeInTheDocument();
+  });
+
+  it('mengirim eventId dan sumber saat memvalidasi tiket sah (200)', async () => {
+    mockGateFetch({
+      verify: () =>
+        jsonResponse({
+          success: true,
+          message: 'Check-in berhasil! Selamat menikmati pertunjukan',
+          data: { isValid: true, status: 'VALID', ticketCode: 'TKT-BATCH1-003', tierName: 'VIP' },
+        }),
+    });
+
+    render(<GatePage />);
+    await selectEvent('2');
+    fireEvent.click(screen.getByText(/\[1\] Tiket Sah \(200\)/i));
+
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith('/api/gate/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ qrPayload: 'QRHASH-3c4e5f6a-003', eventId: 2, source: 'manual' }),
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 3, name: /Tiket valid/i })).toBeInTheDocument();
+    });
+    // riwayat dimuat ulang setelah scan
+    await waitFor(() => {
+      const historyCalls = global.fetch.mock.calls.filter(([u]) =>
+        String(u).startsWith('/api/gate/history?eventId=2')
+      );
+      expect(historyCalls.length).toBeGreaterThanOrEqual(2);
+    });
+  });
+
+  it('menampilkan hasil tiket sudah dipakai (409)', async () => {
+    mockGateFetch({
+      verify: () =>
+        jsonResponse(
+          {
             success: false,
             message: 'Tiket ini sudah pernah digunakan untuk check-in sebelumnya!',
-            data: {
-              isValid: false,
-              ticketCode: 'TKT-BATCH1-001',
-              checkinTime: '18:30 WIB',
-            },
-          }),
-      })
-    );
-
-    render(<GatePage />);
-
-    // Klik preset [2] Sudah Dipakai
-    const presetUsedBtn = screen.getByText(/\[2\] Sudah Dipakai \(409\)/i);
-    fireEvent.click(presetUsedBtn);
-
-    expect(global.fetch).toHaveBeenCalledWith('/api/gate/verify', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ qrPayload: 'QRHASH-8f9d2a1b-001' }),
+            data: { status: 'USED', ticketCode: 'TKT-BATCH1-001' },
+          },
+          409
+        ),
     });
 
-    // Tunggu kartu feedback merah lembut muncul
+    render(<GatePage />);
+    await selectEvent('1');
+    fireEvent.click(screen.getByText(/\[2\] Sudah Dipakai \(409\)/i));
+
     await waitFor(() => {
-      expect(screen.getByRole('status')).toBeInTheDocument();
-      expect(
-        screen.getByRole('heading', { level: 3, name: /Tiket sudah digunakan/i })
-      ).toBeInTheDocument();
+      expect(screen.getByRole('heading', { level: 3, name: /Tiket sudah digunakan/i })).toBeInTheDocument();
       expect(screen.getByText(/Proteksi Anti-Double Check-in Aktif!/i)).toBeInTheDocument();
-      expect(
-        screen.getByText(/Tiket ini sudah pernah digunakan untuk check-in sebelumnya!/i)
-      ).toBeInTheDocument();
     });
   });
 
-  it('harus memvalidasi tiket palsu (404 Not Found) dan menampilkan kartu feedback merah gelap', async () => {
-    global.fetch = jest.fn(() =>
-      Promise.resolve({
-        ok: false,
-        status: 404,
-        json: () =>
-          Promise.resolve({
+  it('menolak tiket acara lain (422) dengan pesan yang jelas', async () => {
+    mockGateFetch({
+      verify: () =>
+        jsonResponse(
+          {
             success: false,
-            message:
-              'Hash e-tiket tidak dikenali dalam basis data sistem. Arahkan pengunjung ke Meja Bantuan.',
-          }),
-      })
-    );
-
-    render(<GatePage />);
-
-    // Masukkan hash tiket palsu secara manual
-    const qrInput = screen.getByPlaceholderText(/STUP-042-01/i);
-    const verifyBtn = screen.getByRole('button', { name: /(?:Validasi|Verifikasi)/i });
-
-    fireEvent.change(qrInput, { target: { value: 'QRHASH-INVALID-000' } });
-    expect(verifyBtn).not.toBeDisabled();
-    fireEvent.click(verifyBtn);
-
-    expect(global.fetch).toHaveBeenCalledWith('/api/gate/verify', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ qrPayload: 'QRHASH-INVALID-000' }),
+            message: 'Tiket ini untuk acara "DPR MERAKYAT", bukan acara yang dipilih.',
+            data: { status: 'WRONG_EVENT', ticketCode: 'TKT-X-001', eventName: 'DPR MERAKYAT' },
+          },
+          422
+        ),
     });
 
-    // Tunggu kartu feedback merah tiket tidak terdaftar muncul
+    render(<GatePage />);
+    await selectEvent('1');
+    fireEvent.click(screen.getByText(/\[1\] Tiket Sah \(200\)/i));
+
     await waitFor(() => {
-      expect(screen.getByRole('status')).toBeInTheDocument();
-      expect(
-        screen.getByRole('heading', { level: 3, name: /Tiket tidak terdaftar/i })
-      ).toBeInTheDocument();
-      expect(screen.getAllByText(/Meja Bantuan/i).length).toBeGreaterThanOrEqual(1);
-      expect(
-        screen.getByText(/Hash e-tiket tidak dikenali dalam basis data sistem/i)
-      ).toBeInTheDocument();
+      expect(screen.getByRole('heading', { level: 3, name: /Tiket untuk acara lain/i })).toBeInTheDocument();
+      expect(screen.getByText(/bukan acara yang dipilih/i)).toBeInTheDocument();
+    });
+  });
+
+  it('menampilkan tiket palsu (404)', async () => {
+    mockGateFetch({
+      verify: () =>
+        jsonResponse({ success: false, message: 'Tiket palsu atau tidak terdaftar', data: { status: 'NOT_FOUND' } }, 404),
+    });
+
+    render(<GatePage />);
+    await selectEvent('1');
+    fireEvent.change(screen.getByPlaceholderText(/STUP-042-01/i), {
+      target: { value: 'QRHASH-INVALID-000' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /^Validasi$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 3, name: /Tiket tidak terdaftar/i })).toBeInTheDocument();
+    });
+  });
+
+  describe('Riwayat', () => {
+    async function openRiwayat() {
+      render(<GatePage />);
+      await selectEvent('1');
+      fireEvent.click(screen.getAllByRole('button', { name: /^Riwayat$/i })[0]);
+      await screen.findByLabelText(/^Acara$/i);
+    }
+
+    function bodyCodes() {
+      const rows = screen.getAllByRole('row').slice(1);
+      return rows.map((r) => within(r).getAllByRole('cell')[2].textContent);
+    }
+
+    it('menyinkronkan dropdown acara secara dua arah antara Scanner Tiket dan Riwayat', async () => {
+      mockGateFetch({ history: HISTORY_ROWS });
+      await openRiwayat();
+
+      const select = screen.getByLabelText(/^Acara$/i);
+      expect(select).toHaveValue('1');
+
+      fireEvent.change(select, { target: { value: '2' } });
+      await waitFor(() => {
+        expect(global.fetch).toHaveBeenCalledWith('/api/gate/history?eventId=2');
+      });
+      // Pilihan acara di Scanner Tiket otomatis ikut berubah ke acara 2
+      fireEvent.click(screen.getAllByRole('button', { name: /^Scanner Tiket$/i })[0]);
+      expect(await screen.findByLabelText(/Acara yang berlangsung/i)).toHaveValue('2');
+    });
+
+    it('mengurutkan berdasarkan waktu terbaru dan terlama', async () => {
+      mockGateFetch({ history: HISTORY_ROWS });
+      await openRiwayat();
+
+      await waitFor(() => expect(bodyCodes()).toEqual(['TKT-C', 'TKT-A', 'TKT-B']));
+      fireEvent.click(screen.getByRole('button', { name: /Waktu: Terbaru/i }));
+      expect(bodyCodes()).toEqual(['TKT-B', 'TKT-A', 'TKT-C']);
+      expect(screen.getByRole('button', { name: /Waktu: Terlama/i })).toBeInTheDocument();
+    });
+
+    it('sort A-Z terpisah dari sort waktu', async () => {
+      mockGateFetch({ history: HISTORY_ROWS });
+      await openRiwayat();
+
+      await waitFor(() => expect(bodyCodes()).toHaveLength(3));
+      fireEvent.click(screen.getByRole('button', { name: /Sort A-Z/i }));
+      expect(bodyCodes()).toEqual(['TKT-A', 'TKT-B', 'TKT-C']);
+      fireEvent.click(screen.getByRole('button', { name: /Sort A-Z/i }));
+      expect(bodyCodes()).toEqual(['TKT-C', 'TKT-B', 'TKT-A']);
+      expect(screen.getByRole('button', { name: /Sort Z-A/i })).toBeInTheDocument();
+    });
+
+    it('memfilter hasil berhasil atau ditolak dengan dropdown terpisah', async () => {
+      mockGateFetch({ history: HISTORY_ROWS });
+      await openRiwayat();
+
+      await waitFor(() => expect(bodyCodes()).toHaveLength(3));
+      const filter = screen.getByLabelText(/^Hasil$/i);
+      fireEvent.change(filter, { target: { value: 'ok' } });
+      expect(bodyCodes()).toEqual(['TKT-A']);
+      fireEvent.change(filter, { target: { value: 'rejected' } });
+      expect(bodyCodes()).toEqual(['TKT-C', 'TKT-B']);
+      fireEvent.change(filter, { target: { value: 'all' } });
+      expect(bodyCodes()).toHaveLength(3);
     });
   });
 });

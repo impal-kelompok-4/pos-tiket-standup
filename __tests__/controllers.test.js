@@ -17,6 +17,12 @@ import { AddonController } from '@/controllers/AddonController';
 import { PromoController } from '@/controllers/PromoController';
 import { ReportController } from '@/controllers/ReportController';
 
+jest.mock('@/config/db', () => ({
+  execute: jest.fn(() =>
+    Promise.reject(Object.assign(new Error('ECONNREFUSED'), { code: 'ECONNREFUSED' }))
+  ),
+}));
+
 describe('Unit Testing Skeleton Controllers (CLS-08 s.d CLS-15)', () => {
   it('TransactionController harus menginisialisasi model dan memiliki method yang valid', async () => {
     const ctrl = new TransactionController();

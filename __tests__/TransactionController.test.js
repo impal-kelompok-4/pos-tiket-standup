@@ -135,9 +135,9 @@ describe('Unit Testing TransactionController (CLS-09 / KF-01, KF-02) - Ryan Akey
       };
       const controller = new TransactionController(undefined, mockTicket);
 
-      const result = await controller.addItem(1, 5);
+      const result = await controller.addItem(1, 3);
       expect(result).toBe(false);
-      expect(mockTicket.checkQuota).toHaveBeenCalledWith(1, 5);
+      expect(mockTicket.checkQuota).toHaveBeenCalledWith(1, 3);
       expect(controller.items).toHaveLength(0);
     });
 
@@ -160,7 +160,7 @@ describe('Unit Testing TransactionController (CLS-09 / KF-01, KF-02) - Ryan Akey
       });
     });
 
-    it('addItem mengakumulasikan kuantitas bila tiket yang sama ditambahkan kembali', async () => {
+    it('addItem mengakumulasikan kuantitas bila tiket yang sama ditambahkan kembali (maksimal 4 tiket/kategori)', async () => {
       const mockTicket = {
         checkQuota: jest.fn().mockResolvedValue(true),
         findById: jest.fn().mockResolvedValue({ id: 2, tier: 'Batch 1', harga: 75000 }),
@@ -168,10 +168,13 @@ describe('Unit Testing TransactionController (CLS-09 / KF-01, KF-02) - Ryan Akey
       const controller = new TransactionController(undefined, mockTicket);
 
       await controller.addItem(2, 2);
-      await controller.addItem(2, 3);
+      await controller.addItem(2, 2);
 
       expect(controller.items).toHaveLength(1);
-      expect(controller.items[0].qty).toBe(5);
+      expect(controller.items[0].qty).toBe(4);
+      // Penambahan melebihi batas 4 tiket per kategori harus ditolak (SKPL 2.4)
+      expect(await controller.addItem(2, 1)).toBe(false);
+      expect(controller.items[0].qty).toBe(4);
     });
 
     it('addItem menggunakan fallback dari findAll jika findById mengembalikan null', async () => {

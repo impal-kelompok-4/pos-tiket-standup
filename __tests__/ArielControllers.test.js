@@ -866,6 +866,58 @@ describe('Unit Testing Modul Backend Ariel Ahnaf Kusuma (103112400050)', () => {
         expect(data.data.payment).toBeDefined();
         expect(data.data.payment.qrString).toBeDefined();
       });
+
+      it('POST /api/checkout menyinkronkan admin_fee ke totalBayar dan menolak admin_fee negatif', async () => {
+        pool.execute
+          .mockResolvedValueOnce([[{ id: 2, tier: 'Batch 1', harga: 75000, sisa_kuota: 10 }]])
+          .mockResolvedValueOnce([[{ id: 2, tier: 'Batch 1', harga: 75000, sisa_kuota: 10 }]])
+          .mockResolvedValueOnce([[{ id: 2, tier: 'Batch 1', harga: 75000, sisa_kuota: 10 }]])
+          .mockResolvedValueOnce([{ affectedRows: 1 }])
+          .mockResolvedValueOnce([{ insertId: 202 }])
+          .mockResolvedValueOnce([{ affectedRows: 1 }]);
+
+        const req = new Request('http://localhost:3000/api/checkout', {
+          method: 'POST',
+          body: JSON.stringify({
+            customer: {
+              nama_pemesan: 'Rina Online',
+              email_pemesan: 'rina@online.id',
+              no_telp_pemesan: '081234567899',
+              metode_pembayaran: 'QRIS',
+            },
+            tickets: [{ id: 2, qty: 1 }],
+            admin_fee: 2000,
+          }),
+        });
+
+        const res = await postCheckout(req);
+        const data = await res.json();
+
+        expect(res.status).toBe(201);
+        expect(data.success).toBe(true);
+        expect(data.data.subtotal).toBe(75000);
+        expect(data.data.adminFee).toBe(2000);
+        expect(data.data.totalBayar).toBe(77000);
+
+        const reqNeg = new Request('http://localhost:3000/api/checkout', {
+          method: 'POST',
+          body: JSON.stringify({
+            customer: {
+              nama_pemesan: 'Rina Online',
+              email_pemesan: 'rina@online.id',
+              no_telp_pemesan: '081234567899',
+              metode_pembayaran: 'QRIS',
+            },
+            tickets: [{ id: 2, qty: 1 }],
+            admin_fee: -1000,
+          }),
+        });
+        pool.execute
+          .mockResolvedValueOnce([[{ id: 2, tier: 'Batch 1', harga: 75000, sisa_kuota: 10 }]])
+          .mockResolvedValueOnce([[{ id: 2, tier: 'Batch 1', harga: 75000, sisa_kuota: 10 }]]);
+        const resNeg = await postCheckout(reqNeg);
+        expect(resNeg.status).toBe(400);
+      });
     });
 
     describe('POST /api/gate/verify', () => {

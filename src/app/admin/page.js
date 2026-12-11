@@ -1,34 +1,55 @@
 /**
  * ============================================================================
  * MODUL          : AdminDashboardView (src/app/admin/page.js)
- * REFERENSI      : DPPL-01 Bab 2.3 & SKPL KF-07, KF-08, KF-09, KF-10, KF-13
- * PENGEMBANG     : Abisar Fathir - 103112400068 (Admin Dashboard UI)
- * DESKRIPSI      : Antarmuka Dasbor Admin terpadu dengan 4 tab navigasi
- *                  (Master Event & Kuota, Katalog Add-on, Voucher Promo,
- *                  dan Laporan Penjualan) untuk tata kelola tiket komedi.
+ * REFERENSI      : Figma Web - Admin/Events (264:5273), Add-on (266:6484),
+ *                  Kode Promo (266:6966), Laporan Penjualan (266:7282)
+ * DESKRIPSI      : Dasbor Admin terpadu 4 tab (Events, Katalog Add-on,
+ *                  Kode Promo, Laporan Penjualan) terhubung ke REST API
+ *                  /api/tickets, /api/addons, /api/promos, /api/reports/summary,
+ *                  dan /api/transactions.
  * ============================================================================
  */
 
 'use client';
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import Link from 'next/link';
+import CalendarDateInput, {
+  parseDateFlexible,
+  toDisplayDateDMY,
+  toIsoDateString,
+} from '@/components/CalendarDateInput';
+import {
+  formatBannerDisplayName,
+  resolveBannerUrl,
+} from '@/lib/banner';
 
-// Tanggal acuan pelaksanaan event untuk pembandingan masa berlaku promo
-const CURRENT_EVENT_DATE = '2026-10-24';
+const CURRENT_EVENT_DATE = '2027-04-05';
 
-// Format angka ke format mata uang Rupiah
-function formatRupiah(angka) {
-  const number = Number(angka) || 0;
+const DEFAULT_EVENT = {
+  id: 1,
+  namaAcara: 'Ceritane Ruwet. - Purwokerto Tour',
+  tanggalAcara: '05/04/2027',
+  jamMulai: '19.00',
+  lokasi: 'Purwokerto',
+  bannerName: 'ceritane_ruwet-banner1376x458.png',
+  isEventActive: true,
+};
+
+const DEFAULT_TICKETS_FALLBACK = [
+  { id: 2, event_id: 1, tier: 'Regular', harga: 75000, sisa_kuota: 120, total_kuota: 150 },
+  { id: 4, event_id: 1, tier: 'VIP', harga: 150000, sisa_kuota: 25, total_kuota: 50 },
+  { id: 5, event_id: 1, tier: 'VVIP', harga: 250000, sisa_kuota: 10, total_kuota: 20 },
+];
+
+const METRIC_BAR_COLORS = ['bg-[#3b82f6]', 'bg-[#facc15]', 'bg-[#16a34a]', 'bg-[#a855f7]'];
+
+function formatAngka(angka) {
   return new Intl.NumberFormat('id-ID', {
-    style: 'currency',
-    currency: 'IDR',
-    minimumFractionDigits: 0,
     maximumFractionDigits: 0,
-  }).format(number);
+  }).format(Number(angka) || 0);
 }
 
-// Format string tanggal secara deterministik tanpa new Date() langsung pada render
 function formatTanggal(strTanggal) {
   if (!strTanggal) return '-';
   try {
@@ -37,7 +58,7 @@ function formatTanggal(strTanggal) {
       const year = parts[0];
       const monthNames = [
         'Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun',
-        'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'
+        'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des',
       ];
       const mIdx = parseInt(parts[1], 10) - 1;
       const day = parseInt(parts[2], 10);
@@ -52,78 +73,105 @@ function formatTanggal(strTanggal) {
 }
 
 export default function AdminDashboardPage() {
-  // --- STATE UTAMA NAVIGASI TAB ---
   const [activeTab, setActiveTab] = useState('events'); // 'events' | 'addons' | 'promos' | 'reports'
-
-  // --- STATE NOTIFIKASI FEEDBACK ---
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [feedback, setFeedback] = useState({ type: '', message: '' });
 
-  // --- STATE DATA TIKET & EVENT (TAB 1) ---
-  const [tickets, setTickets] = useState([
-    { id: 1, tier: 'Early Bird', harga: 50000, sisa_kuota: 0, total_kuota: 50 },
-    { id: 2, tier: 'Batch 1', harga: 75000, sisa_kuota: 120, total_kuota: 150 },
-    { id: 3, tier: 'Batch 2', harga: 100000, sisa_kuota: 80, total_kuota: 100 },
-    { id: 4, tier: 'VIP', harga: 150000, sisa_kuota: 25, total_kuota: 50 },
-    { id: 5, tier: 'VVIP (Meet & Greet)', harga: 250000, sisa_kuota: 10, total_kuota: 20 },
-  ]);
-  const [selectedTicketId, setSelectedTicketId] = useState(2);
-  const [editTicketQuota, setEditTicketQuota] = useState(120);
-  const [isSubmittingTicket, setIsSubmittingTicket] = useState(false);
+  // Event selector & multi-event state
+  const [events, setEvents] = useState([DEFAULT_EVENT]);
+  const [selectedEventId, setSelectedEventId] = useState(1);
+  const [isCreatingEvent, setIsCreatingEvent] = useState(false);
 
-  // State untuk form panel "Ubah acara & tiket" (Sisi Kanan)
-  const [eventDetails, setEventDetails] = useState({
-    namaAcara: 'Stand Up Comedy Night',
-    tanggalAcaraDisplay: '24/10/2026',
-    jamMulai: '16:00',
-    lokasi: 'Purwokerto',
-    isEventActive: true,
+  // Tab 1: Tickets & Event
+  const [tickets, setTickets] = useState(DEFAULT_TICKETS_FALLBACK);
+  const [editingTicketId, setEditingTicketId] = useState(null);
+  const [editTicketDraft, setEditTicketDraft] = useState({
+    tier: '',
+    harga: '',
+    total_kuota: '',
+    sisa_kuota: 0,
+    terjual: 0,
   });
+  const [isSavingTicketRow, setIsSavingTicketRow] = useState(false);
 
-  // --- STATE DATA ADD-ON (TAB 2) ---
+  const [isAddingCategory, setIsAddingCategory] = useState(false);
+  const [newCategoryDraft, setNewCategoryDraft] = useState({
+    tier: '',
+    harga: '',
+    kuota: '',
+  });
+  const [isSavingNewCategory, setIsSavingNewCategory] = useState(false);
+
+  const [isEditingEvent, setIsEditingEvent] = useState(false);
+  const [isSubmittingEvent, setIsSubmittingEvent] = useState(false);
+  const [todayDate, setTodayDate] = useState(null);
+
+  const [eventDetails, setEventDetails] = useState(DEFAULT_EVENT);
+  const [uploadingBanner, setUploadingBanner] = useState(false);
+
+  const eventNameInputRef = useRef(null);
+  const newCategoryInputRef = useRef(null);
+  const bannerFileInputRef = useRef(null);
+
+  // Tab 2: Add-ons
   const [addons, setAddons] = useState([
-    { id: 1, nama_item: 'Paket Snack (Popcorn + Cola)', harga: 15000, stok: 100 },
-    { id: 2, nama_item: 'Popcorn Caramel Large', harga: 20000, stok: 75 },
-    { id: 3, nama_item: 'Es Kopi Susu Komika', harga: 18000, stok: 60 },
-    { id: 4, nama_item: 'Air Mineral 600ml', harga: 5000, stok: 150 },
-    { id: 5, nama_item: 'Official Stiker Pack Stand-Up', harga: 12000, stok: 50 },
+    { id: 1, event_id: 1, nama_item: 'Paket Snack (Popcorn + Cola)', harga: 15000, stok: 100 },
+    { id: 2, event_id: 1, nama_item: 'Popcorn Caramel Large', harga: 20000, stok: 100 },
+    { id: 3, event_id: 1, nama_item: 'Air Mineral 600ml', harga: 5000, stok: 100 },
+    { id: 4, event_id: 1, nama_item: 'Official Sticker Pack Stand-Up', harga: 12000, stok: 100 },
   ]);
   const [addonSearch, setAddonSearch] = useState('');
-  const [addonFilter, setAddonFilter] = useState('semua'); // 'semua' | 'tersedia' | 'habis'
   const [newAddon, setNewAddon] = useState({ nama_item: '', harga: '', stok: '' });
+  const [editingAddonId, setEditingAddonId] = useState(null);
+  const [editAddonDraft, setEditAddonDraft] = useState({
+    nama_item: '',
+    harga: '',
+    stok: '',
+  });
+  const [isSavingAddonRow, setIsSavingAddonRow] = useState(false);
   const [isSubmittingAddon, setIsSubmittingAddon] = useState(false);
 
-  // --- STATE DATA PROMO (TAB 3) ---
+  // Tab 3: Promos
   const [promos, setPromos] = useState([
-    { kode_promo: 'KETAWA10', nominal_potongan: 10000, kuota_promo: 62, total_kuota: 100, tanggal_kadaluarsa: '2026-10-24' },
-    { kode_promo: 'ROAST20', nominal_potongan: 20000, kuota_promo: 38, total_kuota: 100, tanggal_kadaluarsa: '2026-10-24' },
-    { kode_promo: 'OPENING10', nominal_potongan: 10000, kuota_promo: 0, total_kuota: 50, tanggal_kadaluarsa: '2026-10-20' },
-    { kode_promo: 'KOMIKA25', nominal_potongan: 25000, kuota_promo: 25, total_kuota: 50, tanggal_kadaluarsa: '2026-11-15' },
-    { kode_promo: 'MAHASISWA15', nominal_potongan: 15000, kuota_promo: 50, total_kuota: 100, tanggal_kadaluarsa: '2026-11-01' },
+    { kode_promo: 'KETAWA10', event_id: 1, nominal_potongan: 15000, kuota_promo: 100, total_kuota: 100, tanggal_kadaluarsa: '2027-03-04' },
+    { kode_promo: 'ROAST20', event_id: 1, nominal_potongan: 20000, kuota_promo: 100, total_kuota: 100, tanggal_kadaluarsa: '2027-03-04' },
+    { kode_promo: 'KOMIKA51', event_id: 1, nominal_potongan: 5000, kuota_promo: 0, total_kuota: 50, tanggal_kadaluarsa: '2027-01-01' },
+    { kode_promo: 'NGAPAK92', event_id: 1, nominal_potongan: 12000, kuota_promo: 100, total_kuota: 100, tanggal_kadaluarsa: '2027-03-04' },
   ]);
-  const [selectedPromoCode, setSelectedPromoCode] = useState('KETAWA10');
-  const [promoFilter, setPromoFilter] = useState('semua'); // 'semua' | 'aktif' | 'habis'
   const [newPromo, setNewPromo] = useState({
     kode_promo: '',
     nominal_potongan: '',
+    min_transaksi: '',
     kuota_promo: '',
-    tanggal_kadaluarsa: '2026-12-31',
+    tanggal_kadaluarsa: toDisplayDateDMY(CURRENT_EVENT_DATE),
   });
+  const [editingPromoCode, setEditingPromoCode] = useState(null);
+  const [editPromoDraft, setEditPromoDraft] = useState({
+    kode_promo: '',
+    nominal_potongan: '',
+    min_transaksi: '',
+    kuota_promo: '',
+    tanggal_kadaluarsa: toDisplayDateDMY(CURRENT_EVENT_DATE),
+  });
+  const [isSavingPromoRow, setIsSavingPromoRow] = useState(false);
   const [isSubmittingPromo, setIsSubmittingPromo] = useState(false);
 
-  // --- STATE DATA LAPORAN PENJUALAN (TAB 4) ---
+  // Tab 4: Sales Report
+  const [reportStartDate, setReportStartDate] = useState('');
+  const [reportEndDate, setReportEndDate] = useState('');
   const [reportSummary, setReportSummary] = useState({
     totalRevenue: 7080000,
     totalTicketsSold: 70,
     totalTransactions: 42,
     addonRevenue: 450000,
     dailyRevenue: [
-      { tanggal: '2026-10-18', omzet: 850000, jumlah_transaksi: 5 },
-      { tanggal: '2026-10-19', omzet: 600000, jumlah_transaksi: 4 },
-      { tanggal: '2026-10-20', omzet: 950000, jumlah_transaksi: 6 },
-      { tanggal: '2026-10-21', omzet: 1100000, jumlah_transaksi: 7 },
-      { tanggal: '2026-10-22', omzet: 800000, jumlah_transaksi: 5 },
-      { tanggal: '2026-10-23', omzet: 1200000, jumlah_transaksi: 7 },
-      { tanggal: '2026-10-24', omzet: 1580000, jumlah_transaksi: 8 },
+      { label: 'Mon', omzet: 900000 },
+      { label: 'Tue', omzet: 700000 },
+      { label: 'Wed', omzet: 1000000 },
+      { label: 'Thu', omzet: 400000 },
+      { label: 'Fri', omzet: 1120000 },
+      { label: 'Sat', omzet: 880000 },
+      { label: 'Sun', omzet: 600000 },
     ],
   });
   const [recentTransactions, setRecentTransactions] = useState([
@@ -131,7 +179,7 @@ export default function AdminDashboardPage() {
       no_invoice: 'TRX-20261024-042',
       waktu_transaksi: '2026-10-24 19:20:00',
       nama_pemesan: 'Budi Santoso',
-      metode_pembayaran: 'CASH',
+      metode_pembayaran: 'QRIS',
       status_transaksi: 'PAID',
       total_bayar: 170000,
     },
@@ -139,216 +187,832 @@ export default function AdminDashboardPage() {
       no_invoice: 'TRX-20261024-041',
       waktu_transaksi: '2026-10-24 18:45:00',
       nama_pemesan: 'Siti Nurhaliza',
-      metode_pembayaran: 'QRIS',
+      metode_pembayaran: 'CASH',
       status_transaksi: 'PAID',
       total_bayar: 150000,
     },
-    {
-      no_invoice: 'TRX-20261024-040',
-      waktu_transaksi: '2026-10-24 17:15:00',
-      nama_pemesan: 'Dimas Wicaksono',
-      metode_pembayaran: 'QRIS',
-      status_transaksi: 'PAID',
-      total_bayar: 220000,
-    },
-    {
-      no_invoice: 'TRX-20261024-039',
-      waktu_transaksi: '2026-10-24 16:30:00',
-      nama_pemesan: 'Ahmad Fauzi',
-      metode_pembayaran: 'CASH',
-      status_transaksi: 'PAID',
-      total_bayar: 85000,
-    },
-    {
-      no_invoice: 'TRX-20261024-038',
-      waktu_transaksi: '2026-10-24 15:10:00',
-      nama_pemesan: 'Rina Kartika',
-      metode_pembayaran: 'QRIS',
-      status_transaksi: 'PAID',
-      total_bayar: 300000,
-    },
   ]);
-  const [reportMethodFilter, setReportMethodFilter] = useState('semua');
+  const [chartRange, setChartRange] = useState('Weekly');
+  const [reportEventFilter, setReportEventFilter] = useState('all'); // 'all' | String(eventId)
+  const [reportTickets, setReportTickets] = useState(DEFAULT_TICKETS_FALLBACK);
 
-  // --- STATE INDIKATOR LOADING ---
-  const [isLoading, setIsLoading] = useState(false);
-
-  // --- AUTO DISMISS NOTIFIKASI FEEDBACK ---
   useEffect(() => {
     if (feedback.message) {
-      const timer = setTimeout(() => {
-        setFeedback({ type: '', message: '' });
-      }, 4000);
+      const timer = setTimeout(() => setFeedback({ type: '', message: '' }), 4000);
       return () => clearTimeout(timer);
     }
   }, [feedback]);
 
-  // --- FETCH DATA SAAT KOMPONEN DIMUAT ---
   useEffect(() => {
-    async function loadInitialData() {
-      setIsLoading(true);
-      try {
-        // 1. Ambil daftar tiket
-        const resTickets = await fetch('/api/tickets');
-        if (resTickets.ok) {
-          const json = await resTickets.json();
-          if (json.success && Array.isArray(json.data) && json.data.length > 0) {
-            setTickets((prev) =>
-              json.data.map((item) => {
-                const existing = prev.find((p) => p.id === item.id);
-                return {
-                  ...item,
-                  total_kuota: existing?.total_kuota || (Number(item.sisa_kuota) + 30),
-                };
-              })
-            );
-          }
-        }
-
-        // 2. Ambil daftar add-on
-        const resAddons = await fetch('/api/addons');
-        if (resAddons.ok) {
-          const json = await resAddons.json();
-          if (json.success && Array.isArray(json.data) && json.data.length > 0) {
-            setAddons(json.data);
-          }
-        }
-
-        // 3. Ambil daftar promo
-        const resPromos = await fetch('/api/promos');
-        if (resPromos.ok) {
-          const json = await resPromos.json();
-          if (json.success && Array.isArray(json.data) && json.data.length > 0) {
-            setPromos((prev) =>
-              json.data.map((item) => {
-                const existing = prev.find((p) => p.kode_promo === item.kode_promo);
-                return {
-                  ...item,
-                  total_kuota: existing?.total_kuota || 100,
-                };
-              })
-            );
-          }
-        }
-
-        // 4. Ambil ringkasan laporan
-        const resSummary = await fetch('/api/reports/summary');
-        if (resSummary.ok) {
-          const json = await resSummary.json();
-          if (json.success && json.data) {
-            setReportSummary((prev) => ({
-              ...prev,
-              ...json.data,
-              totalRevenue: json.data.totalRevenue || prev.totalRevenue,
-              totalTicketsSold: json.data.totalTicketsSold || prev.totalTicketsSold,
-              totalTransactions: json.data.totalTransactions || prev.totalTransactions,
-              dailyRevenue:
-                Array.isArray(json.data.dailyRevenue) && json.data.dailyRevenue.length > 0
-                  ? json.data.dailyRevenue
-                  : prev.dailyRevenue,
-            }));
-          }
-        }
-
-        // 5. Ambil riwayat transaksi
-        const resTrx = await fetch('/api/transactions');
-        if (resTrx.ok) {
-          const json = await resTrx.json();
-          if (json.success && Array.isArray(json.data) && json.data.length > 0) {
-            setRecentTransactions(json.data.slice(0, 10));
-          }
-        }
-      } catch (err) {
-        console.warn('Gagal memuat beberapa data API awal (menggunakan fallback seeded):', err);
-      } finally {
-        setIsLoading(false);
-      }
-    }
-
-    loadInitialData();
+    const now = new Date();
+    setTodayDate({
+      year: now.getFullYear(),
+      month: now.getMonth(),
+      day: now.getDate(),
+    });
   }, []);
 
-  // Sinkronisasi pilihan tier tiket dengan input kuota pada form
-  function handleSelectTicketTier(tierId) {
-    const idNum = Number(tierId);
-    setSelectedTicketId(idNum);
-    const currentTicket = tickets.find((t) => t.id === idNum);
-    if (currentTicket) {
-      setEditTicketQuota(currentTicket.sisa_kuota);
-    }
-  }
+  useEffect(() => {
+    let ignore = false;
+    async function loadInitialData() {
+      try {
+        const [resTickets, resAddons, resPromos, resSummary, resTrx, resEvent, resAllTickets] =
+          await Promise.all([
+            fetch('/api/tickets?eventId=1'),
+            fetch('/api/addons?eventId=1'),
+            fetch('/api/promos?eventId=1'),
+            fetch('/api/reports/summary?eventId=all'),
+            fetch('/api/transactions'),
+            fetch('/api/event'),
+            fetch('/api/tickets?eventId=all'),
+          ]);
 
-  // --- HANDLER TAB 1: UBAH KUOTA TIKET ---
-  async function handleUpdateTicketQuota(e) {
-    e.preventDefault();
-    const quotaNumber = Number(editTicketQuota);
-    if (isNaN(quotaNumber) || quotaNumber < 0) {
-      setFeedback({ type: 'error', message: 'Sisa kuota tiket tidak boleh bernilai negatif.' });
+        let activeEventId = 1;
+        if (!ignore && resEvent?.ok) {
+          const json = await resEvent.json();
+          if (json.success) {
+            if (Array.isArray(json.events) && json.events.length > 0) {
+              setEvents(json.events);
+            }
+            if (json.data && !Array.isArray(json.data) && json.data.namaAcara) {
+              activeEventId = Number(json.data.id) || 1;
+              setSelectedEventId(activeEventId);
+              setEventDetails((prev) => ({
+                ...prev,
+                ...json.data,
+              }));
+              if (!Array.isArray(json.events) || json.events.length === 0) {
+                setEvents([{ ...DEFAULT_EVENT, ...json.data }]);
+              }
+            }
+          }
+        }
+
+        if (!ignore && resTickets.ok) {
+          const json = await resTickets.json();
+          if (json.success && Array.isArray(json.data) && json.data.length > 0) {
+            setTickets(
+              json.data.map((item) => ({
+                ...item,
+                total_kuota:
+                  item.total_kuota !== undefined && item.total_kuota !== null
+                    ? Number(item.total_kuota)
+                    : Number(item.sisa_kuota),
+              }))
+            );
+          }
+        }
+
+        if (!ignore && activeEventId !== 1) {
+          try {
+            const [resEventTickets, resEventAddons, resEventPromos] = await Promise.all([
+              fetch(`/api/tickets?eventId=${activeEventId}`),
+              fetch(`/api/addons?eventId=${activeEventId}`),
+              fetch(`/api/promos?eventId=${activeEventId}`),
+            ]);
+            if (resEventTickets.ok) {
+              const jsonEvTix = await resEventTickets.json();
+              if (!ignore && jsonEvTix.success && Array.isArray(jsonEvTix.data)) {
+                setTickets(
+                  jsonEvTix.data.map((item) => ({
+                    ...item,
+                    total_kuota:
+                      item.total_kuota !== undefined && item.total_kuota !== null
+                        ? Number(item.total_kuota)
+                        : Number(item.sisa_kuota),
+                  }))
+                );
+              }
+            }
+            if (resEventAddons.ok) {
+              const jsonEvAddons = await resEventAddons.json();
+              if (!ignore && jsonEvAddons.success && Array.isArray(jsonEvAddons.data)) {
+                setAddons(jsonEvAddons.data);
+              }
+            }
+            if (resEventPromos.ok) {
+              const jsonEvPromos = await resEventPromos.json();
+              if (!ignore && jsonEvPromos.success && Array.isArray(jsonEvPromos.data)) {
+                setPromos(jsonEvPromos.data);
+              }
+            }
+          } catch {
+            // Keep loaded event data
+          }
+        } else {
+          if (!ignore && resAddons.ok) {
+            const json = await resAddons.json();
+            if (json.success && Array.isArray(json.data)) {
+              setAddons(json.data);
+            }
+          }
+          if (!ignore && resPromos.ok) {
+            const json = await resPromos.json();
+            if (json.success && Array.isArray(json.data)) {
+              setPromos(json.data);
+            }
+          }
+        }
+
+        if (!ignore && resSummary.ok) {
+          const json = await resSummary.json();
+          if (json.success && json.data) {
+            const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+            setReportSummary({
+              totalRevenue: Number(json.data.totalRevenue) || 0,
+              totalTicketsSold: Number(json.data.totalTicketsSold) || 0,
+              totalTransactions: Number(json.data.totalTransactions) || 0,
+              addonRevenue: Number(json.data.addonRevenue) || 0,
+              dailyRevenue: Array.isArray(json.data.dailyRevenue)
+                ? json.data.dailyRevenue.map((d, idx) => ({
+                    label:
+                      d.label ||
+                      (d.tanggal ? formatTanggal(d.tanggal) : days[idx % 7]),
+                    omzet: Number(d.omzet) || 0,
+                  }))
+                : [],
+            });
+          }
+        }
+
+        if (!ignore && resTrx.ok) {
+          const json = await resTrx.json();
+          if (json.success && Array.isArray(json.data)) {
+            setRecentTransactions(json.data);
+          }
+        }
+
+        if (!ignore && resAllTickets?.ok) {
+          const json = await resAllTickets.json();
+          if (json.success && Array.isArray(json.data)) {
+            setReportTickets(
+              json.data.map((item) => ({
+                ...item,
+                total_kuota:
+                  item.total_kuota !== undefined && item.total_kuota !== null
+                    ? Number(item.total_kuota)
+                    : Number(item.sisa_kuota),
+              }))
+            );
+          }
+        }
+      } catch {
+        // Keep seeded fallback data when DB is offline
+      }
+    }
+    loadInitialData();
+    return () => {
+      ignore = true;
+    };
+  }, []);
+
+  // Computed metrics for Events tab (real breakdown per ticket tier)
+  const ticketStats = useMemo(() => {
+    const normalized = tickets.map((t) => {
+      const total =
+        t.total_kuota !== undefined && t.total_kuota !== null
+          ? Number(t.total_kuota)
+          : Number(t.sisa_kuota);
+      const sisa = Number(t.sisa_kuota) || 0;
+      const terjual = Math.max(0, total - sisa);
+      return { tier: t.tier, total, sisa, terjual };
+    });
+
+    const totalKuota = normalized.reduce((sum, item) => sum + item.total, 0);
+    const sisaKuota = normalized.reduce((sum, item) => sum + item.sisa, 0);
+    const terjual = normalized.reduce((sum, item) => sum + item.terjual, 0);
+
+    const buildRows = (field, grandTotal) => {
+      const top = normalized.slice(0, 3);
+      const restSum = normalized
+        .slice(3)
+        .reduce((sum, item) => sum + item[field], 0);
+      const entries = top.map((item, idx) => ({
+        label: item.tier,
+        value: item[field],
+        pctNum: grandTotal > 0 ? Math.round((item[field] / grandTotal) * 100) : 0,
+        color: METRIC_BAR_COLORS[idx % METRIC_BAR_COLORS.length],
+      }));
+      if (normalized.length > 3) {
+        entries.push({
+          label: 'Lainnya',
+          value: restSum,
+          pctNum: grandTotal > 0 ? Math.round((restSum / grandTotal) * 100) : 0,
+          color: METRIC_BAR_COLORS[3],
+        });
+      }
+      return entries.map((e) => ({
+        ...e,
+        pct: `${e.pctNum}%`,
+      }));
+    };
+
+    return {
+      totalKuota,
+      sisaKuota,
+      terjual,
+      totalRows: buildRows('total', totalKuota),
+      sisaRows: buildRows('sisa', sisaKuota),
+      terjualRows: buildRows('terjual', terjual),
+    };
+  }, [tickets]);
+
+  const filteredAddons = useMemo(() => {
+    if (!addonSearch.trim()) return addons;
+    const q = addonSearch.toLowerCase();
+    return addons.filter((a) => a.nama_item.toLowerCase().includes(q));
+  }, [addons, addonSearch]);
+
+  const selectedEventName = useMemo(() => {
+    const found = events.find((ev) => Number(ev.id) === Number(selectedEventId));
+    return found?.namaAcara || eventDetails.namaAcara || DEFAULT_EVENT.namaAcara;
+  }, [events, selectedEventId, eventDetails.namaAcara]);
+
+  // Event & Ticket Handlers
+  const loadTicketsForEvent = async (eventId) => {
+    try {
+      const res = await fetch(`/api/tickets?eventId=${encodeURIComponent(eventId)}`);
+      if (!res.ok) return;
+      const json = await res.json();
+      if (json.success && Array.isArray(json.data)) {
+        setTickets(
+          json.data.map((item) => ({
+            ...item,
+            total_kuota:
+              item.total_kuota !== undefined && item.total_kuota !== null
+                ? Number(item.total_kuota)
+                : Number(item.sisa_kuota),
+          }))
+        );
+      }
+    } catch {
+      // Keep current list on network error
+    }
+  };
+
+  const loadAddonsForEvent = async (eventId) => {
+    try {
+      const res = await fetch(`/api/addons?eventId=${encodeURIComponent(eventId)}`);
+      if (!res.ok) return;
+      const json = await res.json();
+      if (json.success && Array.isArray(json.data)) {
+        setAddons(json.data);
+      }
+    } catch {
+      // Keep current list on network error
+    }
+  };
+
+  const loadPromosForEvent = async (eventId) => {
+    try {
+      const res = await fetch(`/api/promos?eventId=${encodeURIComponent(eventId)}`);
+      if (!res.ok) return;
+      const json = await res.json();
+      if (json.success && Array.isArray(json.data)) {
+        setPromos(json.data);
+      }
+    } catch {
+      // Keep current list on network error
+    }
+  };
+
+  const loadReportData = async (
+    filterValue,
+    startDateOverride = reportStartDate,
+    endDateOverride = reportEndDate
+  ) => {
+    const isAll = !filterValue || filterValue === 'all';
+    const summaryParams = new URLSearchParams();
+    summaryParams.set('eventId', isAll ? 'all' : String(filterValue));
+    const trxParams = new URLSearchParams();
+    if (!isAll) {
+      trxParams.set('eventId', String(filterValue));
+    }
+    if (startDateOverride) {
+      summaryParams.set('startDate', startDateOverride);
+      trxParams.set('startDate', startDateOverride);
+    }
+    if (endDateOverride) {
+      summaryParams.set('endDate', endDateOverride);
+      trxParams.set('endDate', endDateOverride);
+    }
+
+    const summaryUrl = `/api/reports/summary?${summaryParams.toString()}`;
+    const trxQuery = trxParams.toString();
+    const trxUrl = trxQuery ? `/api/transactions?${trxQuery}` : '/api/transactions';
+    const ticketsUrl = isAll
+      ? '/api/tickets?eventId=all'
+      : `/api/tickets?eventId=${encodeURIComponent(filterValue)}`;
+
+    try {
+      const [resSummary, resTrx, resRepTickets] = await Promise.all([
+        fetch(summaryUrl),
+        fetch(trxUrl),
+        fetch(ticketsUrl),
+      ]);
+
+      if (resSummary.ok) {
+        const json = await resSummary.json();
+        if (json.success && json.data) {
+          const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+          setReportSummary({
+            totalRevenue: Number(json.data.totalRevenue) || 0,
+            totalTicketsSold: Number(json.data.totalTicketsSold) || 0,
+            totalTransactions: Number(json.data.totalTransactions) || 0,
+            addonRevenue: Number(json.data.addonRevenue) || 0,
+            dailyRevenue: Array.isArray(json.data.dailyRevenue)
+              ? json.data.dailyRevenue.map((d, idx) => ({
+                  label:
+                    d.label ||
+                    (d.tanggal ? formatTanggal(d.tanggal) : days[idx % 7]),
+                  omzet: Number(d.omzet) || 0,
+                }))
+              : [],
+          });
+        }
+      }
+
+      if (resTrx.ok) {
+        const json = await resTrx.json();
+        if (json.success && Array.isArray(json.data)) {
+          setRecentTransactions(json.data);
+        }
+      }
+
+      if (resRepTickets.ok) {
+        const json = await resRepTickets.json();
+        if (json.success && Array.isArray(json.data)) {
+          setReportTickets(
+            json.data.map((item) => ({
+              ...item,
+              total_kuota:
+                item.total_kuota !== undefined && item.total_kuota !== null
+                  ? Number(item.total_kuota)
+                  : Number(item.sisa_kuota),
+            }))
+          );
+        }
+      }
+    } catch {
+      // Keep current report state on network error
+    }
+  };
+
+  const handleReportEventFilterChange = async (filterValue) => {
+    setReportEventFilter(filterValue);
+    await loadReportData(filterValue, reportStartDate, reportEndDate);
+  };
+
+  const handleReportDateRangeChange = async (nextStart, nextEnd) => {
+    setReportStartDate(nextStart);
+    setReportEndDate(nextEnd);
+    await loadReportData(reportEventFilter, nextStart, nextEnd);
+  };
+
+  const handleSelectEventChange = async (eventIdValue) => {
+    const nextId = Number(eventIdValue);
+    setSelectedEventId(nextId);
+    setIsCreatingEvent(false);
+    setIsEditingEvent(false);
+    setEditingTicketId(null);
+    setIsAddingCategory(false);
+    setEditingAddonId(null);
+    setAddonSearch('');
+    setEditingPromoCode(null);
+
+    const found = events.find((ev) => Number(ev.id) === nextId);
+    if (found) {
+      setEventDetails(found);
+    }
+    await Promise.all([
+      loadTicketsForEvent(nextId),
+      loadAddonsForEvent(nextId),
+      loadPromosForEvent(nextId),
+    ]);
+  };
+
+  const handleStartCreateEvent = () => {
+    setActiveTab('events');
+    setIsCreatingEvent(true);
+    setIsEditingEvent(true);
+    setEditingTicketId(null);
+    setIsAddingCategory(false);
+    setEventDetails({
+      id: null,
+      namaAcara: '',
+      tanggalAcara: '',
+      jamMulai: '19.00',
+      lokasi: '',
+      bannerName: '',
+      bannerUrl: '',
+      isEventActive: true,
+    });
+    setTimeout(() => {
+      eventNameInputRef.current?.focus();
+    }, 0);
+  };
+
+  const handleCancelEventEdit = () => {
+    setIsCreatingEvent(false);
+    setIsEditingEvent(false);
+    const current = events.find((ev) => Number(ev.id) === Number(selectedEventId));
+    if (current) {
+      setEventDetails(current);
+    }
+  };
+
+  const handleBannerFileChange = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const allowedTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp'];
+    if (file.type && !allowedTypes.includes(file.type.toLowerCase())) {
+      setFeedback({
+        type: 'error',
+        message: 'Format gambar tidak didukung. Gunakan file PNG, JPG, atau WEBP.',
+      });
+      e.target.value = '';
       return;
     }
 
-    setIsSubmittingTicket(true);
+    if (file.size > 5 * 1024 * 1024) {
+      setFeedback({
+        type: 'error',
+        message: 'Ukuran gambar banner maksimal 5 MB.',
+      });
+      e.target.value = '';
+      return;
+    }
+
+    setUploadingBanner(true);
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      const res = await fetch('/api/event/banner', {
+        method: 'POST',
+        body: formData,
+      });
+      const json = await res.json();
+      if (res.ok && json.success && json.data?.bannerName) {
+        if (!isCreatingEvent) setIsEditingEvent(true);
+        setEventDetails((prev) => ({
+          ...prev,
+          bannerName: json.data.bannerName,
+          bannerUrl: json.data.bannerUrl || json.data.bannerName,
+        }));
+        setFeedback({
+          type: 'success',
+          message: `Banner "${json.data.displayName || file.name}" berhasil diunggah.`,
+        });
+      } else {
+        setFeedback({
+          type: 'error',
+          message: json.message || 'Gagal mengunggah gambar banner.',
+        });
+      }
+    } catch {
+      setFeedback({
+        type: 'error',
+        message: 'Gagal terhubung ke server saat mengunggah banner.',
+      });
+    } finally {
+      setUploadingBanner(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleSaveEventDetails = async (e) => {
+    e.preventDefault();
+    if (
+      !eventDetails.namaAcara.trim() ||
+      !eventDetails.tanggalAcara.trim() ||
+      !eventDetails.jamMulai.trim() ||
+      !eventDetails.lokasi.trim()
+    ) {
+      setFeedback({
+        type: 'error',
+        message: 'Nama acara, tanggal, jam mulai, dan lokasi wajib diisi.',
+      });
+      return;
+    }
+
+    if (!String(eventDetails.bannerName || '').trim()) {
+      setFeedback({
+        type: 'error',
+        message: 'Banner acara wajib diunggah terlebih dahulu.',
+      });
+      return;
+    }
+
+    setIsSubmittingEvent(true);
+    try {
+      if (isCreatingEvent) {
+        const res = await fetch('/api/event', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(eventDetails),
+        });
+        const json = await res.json();
+        if (res.ok && json.success && json.data) {
+          const createdEvent = json.data;
+          setEvents((prev) => [...prev, createdEvent]);
+          setSelectedEventId(createdEvent.id);
+          setEventDetails(createdEvent);
+          if (Array.isArray(json.tickets)) {
+            setTickets(
+              json.tickets.map((item) => ({
+                ...item,
+                total_kuota:
+                  item.total_kuota !== undefined && item.total_kuota !== null
+                    ? Number(item.total_kuota)
+                    : Number(item.sisa_kuota),
+              }))
+            );
+          } else {
+            await loadTicketsForEvent(createdEvent.id);
+          }
+          if (Array.isArray(json.addons)) {
+            setAddons(json.addons);
+          } else {
+            await loadAddonsForEvent(createdEvent.id);
+          }
+          if (Array.isArray(json.promos)) {
+            setPromos(json.promos);
+          } else {
+            await loadPromosForEvent(createdEvent.id);
+          }
+          setEditingAddonId(null);
+          setEditingPromoCode(null);
+          setIsCreatingEvent(false);
+          setIsEditingEvent(false);
+          setFeedback({
+            type: 'success',
+            message:
+              'Acara baru berhasil dibuat beserta kategori tiket, produk add-on, dan kode promo default. Silakan atur detailnya secara inline.',
+          });
+        } else {
+          setFeedback({
+            type: 'error',
+            message: json.message || 'Gagal menambahkan acara baru.',
+          });
+        }
+      } else {
+        const res = await fetch('/api/event', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...eventDetails,
+            id: selectedEventId,
+          }),
+        });
+        const json = await res.json();
+        if (res.ok && json.success) {
+          const updatedEvent = json.data || { ...eventDetails, id: selectedEventId };
+          setEvents((prev) =>
+            prev.map((ev) =>
+              Number(ev.id) === Number(selectedEventId) ? updatedEvent : ev
+            )
+          );
+          setEventDetails(updatedEvent);
+          setIsEditingEvent(false);
+          setFeedback({
+            type: 'success',
+            message: 'Detail acara berhasil diperbarui.',
+          });
+        } else {
+          setFeedback({
+            type: 'error',
+            message: json.message || 'Gagal menyimpan detail acara.',
+          });
+        }
+      }
+    } catch {
+      setFeedback({ type: 'error', message: 'Gagal terhubung ke server acara.' });
+    } finally {
+      setIsSubmittingEvent(false);
+    }
+  };
+
+  const handleStartInlineTicketEdit = (ticket) => {
+    const total =
+      ticket.total_kuota !== undefined && ticket.total_kuota !== null
+        ? Number(ticket.total_kuota)
+        : Number(ticket.sisa_kuota);
+    const sisa = Number(ticket.sisa_kuota) || 0;
+    const terjual = Math.max(0, total - sisa);
+
+    setIsAddingCategory(false);
+    setEditingTicketId(ticket.id);
+    setEditTicketDraft({
+      tier: ticket.tier,
+      harga: String(ticket.harga),
+      total_kuota: String(total),
+      sisa_kuota: sisa,
+      terjual,
+    });
+  };
+
+  const handleCancelInlineTicketEdit = () => {
+    setEditingTicketId(null);
+  };
+
+  const handleSaveInlineTicketEdit = async (ticketId) => {
+    const cleanTier = String(editTicketDraft.tier || '').trim();
+    const parsedHarga = Number(editTicketDraft.harga);
+    const parsedTotal = Number(editTicketDraft.total_kuota);
+    const terjual = Number(editTicketDraft.terjual) || 0;
+
+    if (!cleanTier) {
+      setFeedback({ type: 'error', message: 'Nama kategori tiket wajib diisi.' });
+      return;
+    }
+    if (Number.isNaN(parsedHarga) || parsedHarga < 0) {
+      setFeedback({ type: 'error', message: 'Harga tiket tidak boleh bernilai negatif.' });
+      return;
+    }
+    if (Number.isNaN(parsedTotal) || parsedTotal < terjual) {
+      setFeedback({
+        type: 'error',
+        message: `Total kuota tidak boleh lebih kecil dari tiket terjual (${terjual}).`,
+      });
+      return;
+    }
+
+    const nextSisa = Math.max(0, parsedTotal - terjual);
+    setIsSavingTicketRow(true);
+    try {
+      const res = await fetch('/api/tickets', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tierId: ticketId,
+          tier: cleanTier,
+          harga: parsedHarga,
+          total_kuota: parsedTotal,
+          sisa_kuota: nextSisa,
+        }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        setTickets((prev) =>
+          prev.map((t) =>
+            t.id === ticketId
+              ? {
+                  ...t,
+                  tier: cleanTier,
+                  harga: parsedHarga,
+                  total_kuota: parsedTotal,
+                  sisa_kuota: nextSisa,
+                }
+              : t
+          )
+        );
+        setEditingTicketId(null);
+        setFeedback({
+          type: 'success',
+          message: `Kategori tiket ${cleanTier} berhasil diperbarui.`,
+        });
+      } else {
+        setFeedback({
+          type: 'error',
+          message: json.message || 'Gagal memperbarui kategori tiket.',
+        });
+      }
+    } catch {
+      setFeedback({ type: 'error', message: 'Gagal terhubung ke server tiket.' });
+    } finally {
+      setIsSavingTicketRow(false);
+    }
+  };
+
+  const handleDeleteTicketCategory = async (ticket) => {
+    try {
+      const res = await fetch(`/api/tickets?id=${encodeURIComponent(ticket.id)}`, {
+        method: 'DELETE',
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        setTickets((prev) => prev.filter((item) => item.id !== ticket.id));
+        if (editingTicketId === ticket.id) {
+          setEditingTicketId(null);
+        }
+        setFeedback({
+          type: 'success',
+          message: `Kategori tiket ${ticket.tier} berhasil dihapus.`,
+        });
+      } else {
+        setFeedback({
+          type: 'error',
+          message: json.message || 'Gagal menghapus kategori tiket.',
+        });
+      }
+    } catch {
+      setFeedback({ type: 'error', message: 'Gagal menghubungi server tiket.' });
+    }
+  };
+
+  const handleStartAddCategory = () => {
+    setEditingTicketId(null);
+    setIsAddingCategory(true);
+    setNewCategoryDraft({ tier: '', harga: '', kuota: '' });
+    setTimeout(() => {
+      newCategoryInputRef.current?.focus();
+    }, 0);
+  };
+
+  const handleCancelAddCategory = () => {
+    setIsAddingCategory(false);
+    setNewCategoryDraft({ tier: '', harga: '', kuota: '' });
+  };
+
+  const handleSaveNewCategory = async () => {
+    const cleanTier = String(newCategoryDraft.tier || '').trim();
+    const parsedHarga =
+      newCategoryDraft.harga === '' ? 0 : Number(newCategoryDraft.harga);
+    const parsedKuota =
+      newCategoryDraft.kuota === '' ? 0 : Number(newCategoryDraft.kuota);
+
+    if (!cleanTier) {
+      setFeedback({ type: 'error', message: 'Nama kategori tiket wajib diisi.' });
+      return;
+    }
+    if (Number.isNaN(parsedHarga) || parsedHarga < 0) {
+      setFeedback({ type: 'error', message: 'Harga tiket tidak boleh bernilai negatif.' });
+      return;
+    }
+    if (Number.isNaN(parsedKuota) || parsedKuota < 0) {
+      setFeedback({ type: 'error', message: 'Kuota tiket tidak boleh bernilai negatif.' });
+      return;
+    }
+
+    setIsSavingNewCategory(true);
     try {
       const res = await fetch('/api/tickets', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          tierId: Number(selectedTicketId),
-          sisa_kuota: quotaNumber,
+          eventId: selectedEventId,
+          tier: cleanTier,
+          harga: parsedHarga,
+          total_kuota: parsedKuota,
+          sisa_kuota: parsedKuota,
         }),
       });
-
       const json = await res.json();
       if (res.ok && json.success) {
-        setTickets((prev) =>
-          prev.map((t) =>
-            t.id === Number(selectedTicketId)
-              ? { ...t, sisa_kuota: quotaNumber }
-              : t
-          )
-        );
-        const updatedTier = tickets.find((t) => t.id === Number(selectedTicketId));
+        const createdTier = json.data || {
+          id: Date.now(),
+          event_id: selectedEventId,
+          tier: cleanTier,
+          harga: parsedHarga,
+          total_kuota: parsedKuota,
+          sisa_kuota: parsedKuota,
+        };
+        setTickets((prev) => [
+          ...prev,
+          {
+            ...createdTier,
+            total_kuota:
+              createdTier.total_kuota !== undefined
+                ? Number(createdTier.total_kuota)
+                : parsedKuota,
+          },
+        ]);
+        setIsAddingCategory(false);
+        setNewCategoryDraft({ tier: '', harga: '', kuota: '' });
         setFeedback({
           type: 'success',
-          message: `Berhasil memperbarui kuota tiket ${updatedTier?.tier || ''} menjadi ${quotaNumber}.`,
+          message: `Kategori tiket ${cleanTier} berhasil ditambahkan.`,
         });
       } else {
         setFeedback({
           type: 'error',
-          message: json.message || 'Gagal memperbarui kuota tiket.',
+          message: json.message || 'Gagal menambahkan kategori tiket.',
         });
       }
-    } catch (err) {
-      // Fallback update jika koneksi putus
-      setTickets((prev) =>
-        prev.map((t) =>
-          t.id === Number(selectedTicketId) ? { ...t, sisa_kuota: quotaNumber } : t
-        )
-      );
-      setFeedback({
-        type: 'success',
-        message: `Kuota tiket berhasil diperbarui menjadi ${quotaNumber} (offline mode).`,
-      });
+    } catch {
+      setFeedback({ type: 'error', message: 'Gagal terhubung ke server tiket.' });
     } finally {
-      setIsSubmittingTicket(false);
+      setIsSavingNewCategory(false);
     }
-  }
+  };
 
-  // --- HANDLER TAB 2: TAMBAH PRODUK ADD-ON ---
-  async function handleAddAddon(e) {
+  const handleCreateAddon = async (e) => {
     e.preventDefault();
-    if (!newAddon.nama_item.trim()) {
-      setFeedback({ type: 'error', message: 'Nama item produk add-on wajib diisi.' });
+    const cleanName = String(newAddon.nama_item || '').trim();
+    const parsedHarga = Number(newAddon.harga);
+    const parsedStok = Number(newAddon.stok);
+
+    if (!cleanName || newAddon.harga === '' || newAddon.stok === '') {
+      setFeedback({ type: 'error', message: 'Lengkapi nama produk, harga, dan stok awal.' });
       return;
     }
-    const hargaNum = Number(newAddon.harga);
-    const stokNum = Number(newAddon.stok);
-    if (isNaN(hargaNum) || hargaNum < 0) {
-      setFeedback({ type: 'error', message: 'Harga produk tidak boleh kosong atau negatif.' });
+    if (Number.isNaN(parsedHarga) || parsedHarga < 0) {
+      setFeedback({ type: 'error', message: 'Harga produk tidak boleh bernilai negatif.' });
       return;
     }
-    if (isNaN(stokNum) || stokNum < 0) {
-      setFeedback({ type: 'error', message: 'Stok produk tidak boleh kosong atau negatif.' });
+    if (Number.isNaN(parsedStok) || parsedStok < 0) {
+      setFeedback({ type: 'error', message: 'Stok produk tidak boleh bernilai negatif.' });
       return;
     }
 
@@ -358,1557 +1022,2261 @@ export default function AdminDashboardPage() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          nama_item: newAddon.nama_item.trim(),
-          harga: hargaNum,
-          stok: stokNum,
+          eventId: selectedEventId,
+          nama_item: cleanName,
+          harga: parsedHarga,
+          stok: parsedStok,
         }),
       });
-
       const json = await res.json();
       if (res.ok && json.success) {
-        const itemCreated = json.data || {
-          id: Date.now(),
-          nama_item: newAddon.nama_item.trim(),
-          harga: hargaNum,
-          stok: stokNum,
-        };
-        setAddons((prev) => [...prev, itemCreated]);
+        setAddons((prev) => [
+          ...prev,
+          json.data || {
+            id: Date.now(),
+            event_id: selectedEventId,
+            nama_item: cleanName,
+            harga: parsedHarga,
+            stok: parsedStok,
+          },
+        ]);
         setNewAddon({ nama_item: '', harga: '', stok: '' });
         setFeedback({
           type: 'success',
-          message: `Produk "${itemCreated.nama_item}" berhasil ditambahkan ke katalog.`,
+          message: `Produk add-on baru berhasil ditambahkan ke ${selectedEventName}.`,
         });
       } else {
         setFeedback({
           type: 'error',
-          message: json.message || 'Gagal menambahkan produk add-on.',
+          message: json.message || 'Gagal menambah produk add-on.',
         });
       }
-    } catch (err) {
-      const fallbackItem = {
-        id: Date.now(),
-        nama_item: newAddon.nama_item.trim(),
-        harga: hargaNum,
-        stok: stokNum,
-      };
-      setAddons((prev) => [...prev, fallbackItem]);
-      setNewAddon({ nama_item: '', harga: '', stok: '' });
-      setFeedback({
-        type: 'success',
-        message: `Produk "${fallbackItem.nama_item}" berhasil ditambahkan (offline mode).`,
-      });
+    } catch {
+      setFeedback({ type: 'error', message: 'Gagal menghubungi server add-on.' });
     } finally {
       setIsSubmittingAddon(false);
     }
-  }
+  };
 
-  // --- HANDLER TAB 3: TAMBAH VOUCHER PROMO ---
-  async function handleAddPromo(e) {
+  const handleStartInlineAddonEdit = (addon) => {
+    setEditingAddonId(addon.id);
+    setEditAddonDraft({
+      nama_item: addon.nama_item,
+      harga: String(addon.harga),
+      stok: String(addon.stok),
+    });
+  };
+
+  const handleCancelInlineAddonEdit = () => {
+    setEditingAddonId(null);
+  };
+
+  const handleSaveInlineAddonEdit = async (addonId) => {
+    const cleanName = String(editAddonDraft.nama_item || '').trim();
+    const parsedHarga = Number(editAddonDraft.harga);
+    const parsedStok = Number(editAddonDraft.stok);
+
+    if (!cleanName) {
+      setFeedback({ type: 'error', message: 'Nama produk add-on wajib diisi.' });
+      return;
+    }
+    if (Number.isNaN(parsedHarga) || parsedHarga < 0) {
+      setFeedback({ type: 'error', message: 'Harga produk tidak boleh bernilai negatif.' });
+      return;
+    }
+    if (Number.isNaN(parsedStok) || parsedStok < 0) {
+      setFeedback({ type: 'error', message: 'Stok produk tidak boleh bernilai negatif.' });
+      return;
+    }
+
+    setIsSavingAddonRow(true);
+    try {
+      const res = await fetch('/api/addons', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: addonId,
+          nama_item: cleanName,
+          harga: parsedHarga,
+          stok: parsedStok,
+        }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        const updatedItem = json.data || {
+          id: addonId,
+          nama_item: cleanName,
+          harga: parsedHarga,
+          stok: parsedStok,
+        };
+        setAddons((prev) =>
+          prev.map((item) =>
+            item.id === addonId ? { ...item, ...updatedItem } : item
+          )
+        );
+        setEditingAddonId(null);
+        setFeedback({
+          type: 'success',
+          message: `Produk ${cleanName} berhasil diperbarui.`,
+        });
+      } else {
+        setFeedback({
+          type: 'error',
+          message: json.message || 'Gagal memperbarui produk add-on.',
+        });
+      }
+    } catch {
+      setFeedback({ type: 'error', message: 'Gagal menghubungi server add-on.' });
+    } finally {
+      setIsSavingAddonRow(false);
+    }
+  };
+
+  const handleDeleteAddon = async (addon) => {
+    try {
+      const res = await fetch(`/api/addons?id=${encodeURIComponent(addon.id)}`, {
+        method: 'DELETE',
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        setAddons((prev) => prev.filter((item) => item.id !== addon.id));
+        if (editingAddonId === addon.id) {
+          setEditingAddonId(null);
+        }
+        setFeedback({ type: 'success', message: `Produk ${addon.nama_item} berhasil dihapus.` });
+      } else {
+        setFeedback({
+          type: 'error',
+          message: json.message || 'Gagal menghapus produk add-on.',
+        });
+      }
+    } catch {
+      setFeedback({ type: 'error', message: 'Gagal menghubungi server add-on.' });
+    }
+  };
+
+  const handleCreatePromo = async (e) => {
     e.preventDefault();
-    if (!newPromo.kode_promo.trim()) {
-      setFeedback({ type: 'error', message: 'Kode voucher promo wajib diisi.' });
+    const targetCode = String(newPromo.kode_promo || '').trim().toUpperCase();
+    const parsedPotongan = Number(newPromo.nominal_potongan);
+    const parsedMinTransaksi =
+      newPromo.min_transaksi === '' ? 0 : Number(newPromo.min_transaksi);
+    const parsedKuota = Number(newPromo.kuota_promo);
+    const parsedExpiry = parseDateFlexible(newPromo.tanggal_kadaluarsa);
+
+    if (
+      !targetCode ||
+      newPromo.nominal_potongan === '' ||
+      newPromo.kuota_promo === ''
+    ) {
+      setFeedback({ type: 'error', message: 'Lengkapi kode promo, nominal potongan, dan kuota.' });
       return;
     }
-    const potonganNum = Number(newPromo.nominal_potongan);
-    const kuotaNum = Number(newPromo.kuota_promo);
-    if (isNaN(potonganNum) || potonganNum < 0) {
-      setFeedback({ type: 'error', message: 'Nominal potongan tidak boleh bernilai negatif.' });
+    if (Number.isNaN(parsedPotongan) || parsedPotongan < 0) {
+      setFeedback({ type: 'error', message: 'Nominal potongan promo tidak boleh negatif.' });
       return;
     }
-    if (isNaN(kuotaNum) || kuotaNum <= 0) {
-      setFeedback({ type: 'error', message: 'Kuota promo harus lebih dari 0.' });
+    if (Number.isNaN(parsedMinTransaksi) || parsedMinTransaksi < 0) {
+      setFeedback({ type: 'error', message: 'Minimal transaksi promo tidak boleh negatif.' });
+      return;
+    }
+    if (Number.isNaN(parsedKuota) || parsedKuota <= 0) {
+      setFeedback({ type: 'error', message: 'Kuota promo baru harus lebih dari 0.' });
+      return;
+    }
+    if (!parsedExpiry) {
+      setFeedback({ type: 'error', message: 'Format tanggal berakhir harus valid (DD/MM/YYYY).' });
       return;
     }
 
+    const expiryIso = toIsoDateString(newPromo.tanggal_kadaluarsa);
     setIsSubmittingPromo(true);
-    const cleanKode = newPromo.kode_promo.trim().toUpperCase();
     try {
       const res = await fetch('/api/promos', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          kode_promo: cleanKode,
-          nominal_potongan: potonganNum,
-          kuota_promo: kuotaNum,
-          tanggal_kadaluarsa: newPromo.tanggal_kadaluarsa,
+          eventId: selectedEventId,
+          kode_promo: targetCode,
+          nominal_potongan: parsedPotongan,
+          min_transaksi: parsedMinTransaksi,
+          kuota_promo: parsedKuota,
+          tanggal_kadaluarsa: expiryIso,
         }),
       });
-
       const json = await res.json();
       if (res.ok && json.success) {
-        const itemCreated = json.data || {
-          kode_promo: cleanKode,
-          nominal_potongan: potonganNum,
-          kuota_promo: kuotaNum,
-          total_kuota: kuotaNum,
-          tanggal_kadaluarsa: newPromo.tanggal_kadaluarsa,
-        };
         setPromos((prev) => [
-          ...prev.filter((p) => p.kode_promo !== cleanKode),
-          { ...itemCreated, total_kuota: kuotaNum },
+          ...prev,
+          json.data || {
+            kode_promo: targetCode,
+            event_id: selectedEventId,
+            nominal_potongan: parsedPotongan,
+            min_transaksi: parsedMinTransaksi,
+            kuota_promo: parsedKuota,
+            tanggal_kadaluarsa: expiryIso,
+          },
         ]);
-        setSelectedPromoCode(cleanKode);
         setNewPromo({
           kode_promo: '',
           nominal_potongan: '',
+          min_transaksi: '',
           kuota_promo: '',
-          tanggal_kadaluarsa: '2026-12-31',
+          tanggal_kadaluarsa: toDisplayDateDMY(CURRENT_EVENT_DATE),
         });
         setFeedback({
           type: 'success',
-          message: `Kode promo "${cleanKode}" berhasil dibuat.`,
+          message: `Kode promo ${targetCode} berhasil ditambahkan ke ${selectedEventName}.`,
         });
       } else {
         setFeedback({
           type: 'error',
-          message: json.message || 'Gagal menambahkan voucher promo.',
+          message: json.message || 'Gagal menyimpan kode promo.',
         });
       }
-    } catch (err) {
-      const fallbackPromo = {
-        kode_promo: cleanKode,
-        nominal_potongan: potonganNum,
-        kuota_promo: kuotaNum,
-        total_kuota: kuotaNum,
-        tanggal_kadaluarsa: newPromo.tanggal_kadaluarsa,
-      };
-      setPromos((prev) => [
-        ...prev.filter((p) => p.kode_promo !== cleanKode),
-        fallbackPromo,
-      ]);
-      setSelectedPromoCode(cleanKode);
-      setNewPromo({
-        kode_promo: '',
-        nominal_potongan: '',
-        kuota_promo: '',
-        tanggal_kadaluarsa: '2026-12-31',
-      });
-      setFeedback({
-        type: 'success',
-        message: `Kode promo "${cleanKode}" berhasil dibuat (offline mode).`,
-      });
+    } catch {
+      setFeedback({ type: 'error', message: 'Gagal menghubungi server promo.' });
     } finally {
       setIsSubmittingPromo(false);
     }
-  }
+  };
 
-  // --- FILTERED ADDONS (TAB 2) ---
-  const filteredAddons = useMemo(() => {
-    return addons.filter((item) => {
-      const matchSearch = item.nama_item.toLowerCase().includes(addonSearch.toLowerCase());
-      if (!matchSearch) return false;
-      if (addonFilter === 'tersedia') return Number(item.stok) > 0;
-      if (addonFilter === 'habis') return Number(item.stok) <= 0;
-      return true;
+  const handleStartInlinePromoEdit = (promo) => {
+    setEditingPromoCode(promo.kode_promo);
+    setEditPromoDraft({
+      kode_promo: promo.kode_promo,
+      nominal_potongan: String(promo.nominal_potongan),
+      min_transaksi: String(Number(promo.min_transaksi) || 0),
+      kuota_promo: String(promo.kuota_promo),
+      tanggal_kadaluarsa: toDisplayDateDMY(promo.tanggal_kadaluarsa || CURRENT_EVENT_DATE),
     });
-  }, [addons, addonSearch, addonFilter]);
+  };
 
-  // --- FILTERED PROMOS (TAB 3) ---
-  const filteredPromos = useMemo(() => {
-    return promos.filter((promo) => {
-      const expDate = promo.tanggal_kadaluarsa ? String(promo.tanggal_kadaluarsa).split('T')[0] : '';
-      const isExpired = expDate ? expDate < CURRENT_EVENT_DATE : false;
-      const isOutOfQuota = Number(promo.kuota_promo) <= 0;
-      const isActive = !isExpired && !isOutOfQuota;
+  const handleCancelInlinePromoEdit = () => {
+    setEditingPromoCode(null);
+  };
 
-      if (promoFilter === 'aktif') return isActive;
-      if (promoFilter === 'habis') return isExpired || isOutOfQuota;
-      return true;
-    });
-  }, [promos, promoFilter]);
+  const handleSaveInlinePromoEdit = async (originalCode) => {
+    const nextCode = String(editPromoDraft.kode_promo || '').trim().toUpperCase();
+    const parsedPotongan = Number(editPromoDraft.nominal_potongan);
+    const parsedMinTransaksi =
+      editPromoDraft.min_transaksi === '' ? 0 : Number(editPromoDraft.min_transaksi);
+    const parsedKuota = Number(editPromoDraft.kuota_promo);
+    const parsedExpiry = parseDateFlexible(editPromoDraft.tanggal_kadaluarsa);
 
-  // Promo terpilih untuk rincian kuota bawah
-  const currentPromo = useMemo(() => {
-    return promos.find((p) => p.kode_promo === selectedPromoCode) || promos[0] || null;
-  }, [promos, selectedPromoCode]);
+    if (!nextCode) {
+      setFeedback({ type: 'error', message: 'Kode promo wajib diisi.' });
+      return;
+    }
+    if (Number.isNaN(parsedPotongan) || parsedPotongan < 0) {
+      setFeedback({ type: 'error', message: 'Nominal potongan promo tidak boleh negatif.' });
+      return;
+    }
+    if (Number.isNaN(parsedMinTransaksi) || parsedMinTransaksi < 0) {
+      setFeedback({ type: 'error', message: 'Minimal transaksi promo tidak boleh negatif.' });
+      return;
+    }
+    if (Number.isNaN(parsedKuota) || parsedKuota < 0) {
+      setFeedback({ type: 'error', message: 'Kuota promo tidak boleh negatif.' });
+      return;
+    }
+    if (!parsedExpiry) {
+      setFeedback({ type: 'error', message: 'Format tanggal berakhir harus valid (DD/MM/YYYY).' });
+      return;
+    }
 
-  // --- FILTERED TRANSACTIONS (TAB 4) ---
-  const filteredTransactions = useMemo(() => {
-    if (reportMethodFilter === 'semua') return recentTransactions;
-    return recentTransactions.filter(
-      (trx) => trx.metode_pembayaran?.toUpperCase() === reportMethodFilter.toUpperCase()
+    const expiryIso = toIsoDateString(editPromoDraft.tanggal_kadaluarsa);
+    setIsSavingPromoRow(true);
+    try {
+      const payload = {
+        kode_promo: originalCode,
+        ...(nextCode !== originalCode ? { new_kode_promo: nextCode } : {}),
+        nominal_potongan: parsedPotongan,
+        min_transaksi: parsedMinTransaksi,
+        kuota_promo: parsedKuota,
+        tanggal_kadaluarsa: expiryIso,
+      };
+      const res = await fetch('/api/promos', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        const updatedPromo = json.data || {
+          kode_promo: nextCode,
+          nominal_potongan: parsedPotongan,
+          min_transaksi: parsedMinTransaksi,
+          kuota_promo: parsedKuota,
+          tanggal_kadaluarsa: expiryIso,
+        };
+        setPromos((prev) =>
+          prev.map((item) =>
+            item.kode_promo === originalCode
+              ? { ...item, ...updatedPromo, kode_promo: updatedPromo.kode_promo || nextCode }
+              : item
+          )
+        );
+        setEditingPromoCode(null);
+        setFeedback({
+          type: 'success',
+          message: `Kode promo ${updatedPromo.kode_promo || nextCode} berhasil diperbarui.`,
+        });
+      } else {
+        setFeedback({
+          type: 'error',
+          message: json.message || 'Gagal memperbarui kode promo.',
+        });
+      }
+    } catch {
+      setFeedback({ type: 'error', message: 'Gagal menghubungi server promo.' });
+    } finally {
+      setIsSavingPromoRow(false);
+    }
+  };
+
+  const handleDeletePromo = async (promo) => {
+    try {
+      const res = await fetch(
+        `/api/promos?kode=${encodeURIComponent(promo.kode_promo)}`,
+        { method: 'DELETE' }
+      );
+      const json = await res.json();
+      if (res.ok && json.success) {
+        setPromos((prev) =>
+          prev.filter((item) => item.kode_promo !== promo.kode_promo)
+        );
+        if (editingPromoCode === promo.kode_promo) {
+          setEditingPromoCode(null);
+        }
+        setFeedback({ type: 'success', message: `Kode promo ${promo.kode_promo} berhasil dihapus.` });
+      } else {
+        setFeedback({
+          type: 'error',
+          message: json.message || 'Gagal menghapus kode promo.',
+        });
+      }
+    } catch {
+      setFeedback({ type: 'error', message: 'Gagal menghubungi server promo.' });
+    }
+  };
+
+  const handleExportCsv = () => {
+    const headers = ['No Invoice', 'Waktu', 'Pembeli', 'Metode', 'Total Bersih', 'Status'];
+    const rows = recentTransactions.map((t) => [
+      t.no_invoice,
+      t.waktu_transaksi,
+      t.nama_pemesan || '-',
+      t.metode_pembayaran,
+      t.total_bayar,
+      t.status_transaksi,
+    ]);
+    const csvContent = [headers, ...rows].map((r) => r.join(',')).join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'laporan-penjualan-tiket.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const maxDailyRevenue = useMemo(() => {
+    return Math.max(
+      1250000,
+      ...reportSummary.dailyRevenue.map((d) => Number(d.omzet) || 0)
     );
-  }, [recentTransactions, reportMethodFilter]);
-
-  // Perhitungan ringkasan kuota tiket (Tab 1)
-  const totalQuotaAll = useMemo(() => {
-    return tickets.reduce((acc, t) => acc + (Number(t.total_kuota) || (Number(t.sisa_kuota) + 30)), 0);
-  }, [tickets]);
-
-  const totalRemainingQuota = useMemo(() => {
-    return tickets.reduce((acc, t) => acc + Number(t.sisa_kuota || 0), 0);
-  }, [tickets]);
-
-  const totalSoldTickets = useMemo(() => {
-    const diff = totalQuotaAll - totalRemainingQuota;
-    return diff > 0 ? diff : reportSummary.totalTicketsSold || 0;
-  }, [totalQuotaAll, totalRemainingQuota, reportSummary.totalTicketsSold]);
-
-  // Maksimum omzet harian untuk penskalaan grafik batang (Tab 4)
-  const maxDailyOmzet = useMemo(() => {
-    if (!reportSummary.dailyRevenue || reportSummary.dailyRevenue.length === 0) return 1000000;
-    const maxVal = Math.max(...reportSummary.dailyRevenue.map((d) => Number(d.omzet) || 0));
-    return maxVal > 0 ? maxVal : 1000000;
   }, [reportSummary.dailyRevenue]);
 
+  const reportCategoryBreakdown = useMemo(() => {
+    if (reportEventFilter !== 'all') {
+      return reportTickets.map((t) => {
+        const total =
+          t.total_kuota !== undefined && t.total_kuota !== null
+            ? Number(t.total_kuota)
+            : Number(t.sisa_kuota);
+        const sisa = Number(t.sisa_kuota) || 0;
+        const sold = Math.max(0, total - sisa);
+        const pct = total > 0 ? Math.min(100, Math.round((sold / total) * 100)) : 0;
+        return {
+          key: String(t.id),
+          tier: t.tier,
+          total,
+          sold,
+          pct,
+        };
+      });
+    }
+
+    const grouped = new Map();
+    reportTickets.forEach((t) => {
+      const key = String(t.tier || '').trim() || 'Lainnya';
+      const total =
+        t.total_kuota !== undefined && t.total_kuota !== null
+          ? Number(t.total_kuota)
+          : Number(t.sisa_kuota);
+      const sisa = Number(t.sisa_kuota) || 0;
+      const sold = Math.max(0, total - sisa);
+      const existing = grouped.get(key) || { key, tier: key, total: 0, sold: 0 };
+      existing.total += total;
+      existing.sold += sold;
+      grouped.set(key, existing);
+    });
+
+    return Array.from(grouped.values()).map((item) => ({
+      ...item,
+      pct: item.total > 0 ? Math.min(100, Math.round((item.sold / item.total) * 100)) : 0,
+    }));
+  }, [reportTickets, reportEventFilter]);
+
+  const tabMeta = {
+    events: { breadcrumb: 'Events' },
+    addons: { breadcrumb: 'Katalog Add-on' },
+    promos: { breadcrumb: 'Kode Promo' },
+    reports: { breadcrumb: 'Laporan Penjualan' },
+  };
+
+  const navItems = [
+    {
+      key: 'events',
+      label: 'Events',
+      activeIcon: '/figma/a849a.svg',
+      inactiveIcon: '/figma/27f3d.svg',
+    },
+    {
+      key: 'addons',
+      label: 'Katalog Add-on',
+      activeIcon: '/figma/e609e.svg',
+      inactiveIcon: '/figma/adbfb.svg',
+    },
+    {
+      key: 'promos',
+      label: 'Kode Promo',
+      activeIcon: '/figma/ec4da.svg',
+      inactiveIcon: '/figma/aeefb.svg',
+    },
+    {
+      key: 'reports',
+      label: 'Laporan Penjualan',
+      activeIcon: '/figma/b6215.svg',
+      inactiveIcon: '/figma/d4bf5.svg',
+    },
+  ];
+
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col md:flex-row antialiased">
-      {/* ==================================================================== */}
-      {/* SIDEBAR NAVIGASI DASBOR ADMIN (Sisi Kiri)                            */}
-      {/* ==================================================================== */}
-      <aside className="w-full md:w-64 bg-white border-r border-slate-200 flex flex-col justify-between shrink-0 shadow-xs">
-        <div>
-          {/* Logo Brand Acara */}
-          <div className="p-6 border-b border-slate-100 flex items-center justify-between">
-            <Link href="/" className="flex items-center gap-2 group">
-              <div className="w-9 h-9 rounded-xl bg-blue-600 flex items-center justify-center text-white shadow-xs group-hover:bg-blue-700 transition-colors">
-                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth="2"
-                    d="M15 5v2m0 4v2m0 4v2M5 5a2 2 0 00-2 2v3a2 2 0 110 4v3a2 2 0 002 2h14a2 2 0 002-2v-3a2 2 0 110-4V7a2 2 0 00-2-2H5z"
-                  />
-                </svg>
-              </div>
-              <span className="text-xl font-bold tracking-tight text-slate-900">
-                Tiket<span className="text-blue-600">.</span>
-              </span>
+    <div className="min-h-screen bg-[#f8fafc] text-[#09090b] flex flex-col md:flex-row">
+      {/* Left Sidebar (Desktop) */}
+      <aside className="hidden md:flex md:sticky md:top-0 md:h-screen w-[240px] shrink-0 bg-[#f8fafc] border-r border-[#d4d4d4] flex-col justify-between px-6 py-10 overflow-y-auto">
+        <div className="space-y-10">
+          <div className="flex items-center gap-3">
+            <Link href="/" className="text-[28px] font-bold text-black leading-none">
+              Tiket.
             </Link>
-            <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 border border-blue-200">
+            <span className="px-2.5 py-0.5 rounded-[4px] bg-[#f3e8ff] text-[#9810fa] text-xs font-semibold">
               Admin
             </span>
           </div>
 
-          {/* Navigasi Vertikal 4 Tab */}
-          <nav className="p-4 space-y-1.5" aria-label="Menu Admin">
-            {/* Tab 1: Master Event & Kuota */}
-            <button
-              onClick={() => setActiveTab('events')}
-              className={`w-full flex items-center gap-3 px-3.5 py-3 rounded-xl text-sm font-semibold transition-all ${
-                activeTab === 'events'
-                  ? 'bg-blue-50 text-blue-600 border border-blue-200 shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <svg className="w-5 h-5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth="2"
-                  d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"
-                />
-              </svg>
-              <span>Master Event & Kuota</span>
-            </button>
-
-            {/* Tab 2: Katalog Add-on */}
-            <button
-              onClick={() => setActiveTab('addons')}
-              className={`w-full flex items-center gap-3 px-3.5 py-3 rounded-xl text-sm font-semibold transition-all ${
-                activeTab === 'addons'
-                  ? 'bg-blue-50 text-blue-600 border border-blue-200 shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <svg className="w-5 h-5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth="2"
-                  d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"
-                />
-              </svg>
-              <span>Katalog Add-on</span>
-            </button>
-
-            {/* Tab 3: Kode Promo */}
-            <button
-              onClick={() => setActiveTab('promos')}
-              className={`w-full flex items-center gap-3 px-3.5 py-3 rounded-xl text-sm font-semibold transition-all ${
-                activeTab === 'promos'
-                  ? 'bg-blue-50 text-blue-600 border border-blue-200 shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <svg className="w-5 h-5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth="2"
-                  d="M7 7h.01M7 3h5c.512 0 1.024.195 1.414.586l7 7a2 2 0 010 2.828l-7 7a2 2 0 01-2.828 0l-7-7A1.994 1.994 0 013 12V7a4 4 0 014-4z"
-                />
-              </svg>
-              <span>Kode Promo</span>
-            </button>
-
-            {/* Tab 4: Laporan Penjualan */}
-            <button
-              onClick={() => setActiveTab('reports')}
-              className={`w-full flex items-center gap-3 px-3.5 py-3 rounded-xl text-sm font-semibold transition-all ${
-                activeTab === 'reports'
-                  ? 'bg-blue-50 text-blue-600 border border-blue-200 shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <svg className="w-5 h-5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth="2"
-                  d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"
-                />
-              </svg>
-              <span>Laporan Penjualan</span>
-            </button>
+          <nav aria-label="Navigasi Admin" className="space-y-4">
+            {navItems.map((item) => {
+              const isActive = activeTab === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => {
+                    setActiveTab(item.key);
+                    if (item.key === 'reports') {
+                      loadReportData(reportEventFilter);
+                    }
+                  }}
+                  className={`w-full flex items-center gap-3 py-2 text-left text-base transition-colors cursor-pointer ${
+                    isActive
+                      ? 'font-semibold text-[#09090b]'
+                      : 'font-normal text-[#71717b] hover:text-[#09090b]'
+                  }`}
+                >
+                  <img
+                    src={isActive ? item.activeIcon : item.inactiveIcon}
+                    alt=""
+                    aria-hidden="true"
+                    className="size-6 shrink-0"
+                  />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
           </nav>
-
-          {/* Quick links ke portal sistem lainnya */}
-          <div className="px-4 py-3 border-t border-slate-100">
-            <p className="px-3 text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
-              Pintas Navigasi
-            </p>
-            <div className="space-y-1">
-              <Link
-                href="/pos"
-                className="flex items-center gap-2.5 px-3 py-2 text-xs font-medium text-slate-600 rounded-lg hover:bg-slate-100 hover:text-slate-900"
-              >
-                <svg className="w-4 h-4 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4" />
-                </svg>
-                <span>Kasir PoS Desktop</span>
-              </Link>
-              <Link
-                href="/order"
-                className="flex items-center gap-2.5 px-3 py-2 text-xs font-medium text-slate-600 rounded-lg hover:bg-slate-100 hover:text-slate-900"
-              >
-                <svg className="w-4 h-4 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M16 11V7a4 4 0 00-8 0v4M5 9h14l1 12H4L5 9z" />
-                </svg>
-                <span>Pemesanan Mandiri Online</span>
-              </Link>
-              <Link
-                href="/gate"
-                className="flex items-center gap-2.5 px-3 py-2 text-xs font-medium text-slate-600 rounded-lg hover:bg-slate-100 hover:text-slate-900"
-              >
-                <svg className="w-4 h-4 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 4v1m6 11h2m-6 0h-2v4m0-11v3m0 0h.01M12 12h4.01M16 20h4M4 12h4m12 0h.01M5 8h2a1 1 0 001-1V5a1 1 0 00-1-1H5a1 1 0 00-1 1v2a1 1 0 001 1zm12 0h2a1 1 0 001-1V5a1 1 0 00-1-1h-2a1 1 0 00-1 1v2a1 1 0 001 1zM5 20h2a1 1 0 001-1v-2a1 1 0 00-1-1H5a1 1 0 00-1 1v2a1 1 0 001 1z" />
-                </svg>
-                <span>Gate Scanner Check-in</span>
-              </Link>
-            </div>
-          </div>
         </div>
 
-        {/* Profil Bawah & Keluar */}
-        <div className="p-4 border-t border-slate-200">
-          <div className="flex items-center justify-between p-2 rounded-xl bg-slate-50 border border-slate-200">
-            <div className="flex items-center gap-3">
-              <div className="w-9 h-9 rounded-full bg-blue-100 text-blue-700 font-bold flex items-center justify-center text-sm border border-blue-200">
-                AD
-              </div>
-              <div className="overflow-hidden">
-                <p className="text-xs font-bold text-slate-900 truncate">Admin Acara</p>
-                <p className="text-[11px] text-slate-500 truncate">Administrator</p>
-              </div>
-            </div>
-            <Link
-              href="/login"
-              title="Keluar dari akun admin"
-              className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
-            >
-              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth="2"
-                  d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"
-                />
-              </svg>
-            </Link>
-          </div>
-        </div>
+        <Link
+          href="/login"
+          onClick={() => {
+            fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+          }}
+          className="inline-flex items-center gap-3 py-2 text-base text-[#71717b] hover:text-[#09090b] transition-colors"
+        >
+          <img
+            src="/figma/66286.svg"
+            alt=""
+            aria-hidden="true"
+            className="size-6 shrink-0"
+          />
+          <span>Log out</span>
+        </Link>
       </aside>
 
-      {/* ==================================================================== */}
-      {/* KONTEN UTAMA DASBOR (Sisi Kanan)                                     */}
-      {/* ==================================================================== */}
-      <main className="flex-1 flex flex-col min-w-0 overflow-y-auto">
-        {/* Top Header Bar */}
-        <header className="bg-white border-b border-slate-200 px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 sticky top-0 z-10 shadow-2xs">
-          <div>
-            <nav className="flex items-center gap-2 text-xs text-slate-500 mb-1" aria-label="Breadcrumb">
-              <span>Sistem Pemesanan Tiket</span>
-              <span>/</span>
-              <span className="font-semibold text-slate-800">
-                {activeTab === 'events' && 'Master Event & Kuota'}
-                {activeTab === 'addons' && 'Katalog Add-on'}
-                {activeTab === 'promos' && 'Voucher Promo'}
-                {activeTab === 'reports' && 'Laporan Penjualan'}
-              </span>
-            </nav>
-            <h1 className="text-xl font-bold text-slate-900">
-              {activeTab === 'events' && 'Master Event & Kuota'}
-              {activeTab === 'addons' && 'Katalog Produk Add-on'}
-              {activeTab === 'promos' && 'Manajemen Voucher Promo'}
-              {activeTab === 'reports' && 'Laporan & Analitik Penjualan'}
-            </h1>
-            {activeTab === 'events' && (
-              <p className="text-xs text-slate-500 mt-0.5">
-                Atur informasi acara, kategori tiket dan kapasitas penjualan.
-              </p>
-            )}
+      {/* Right Workspace */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Top Bar */}
+        <header className="h-16 sm:h-[80px] bg-[#f8fafc] border-b border-[#d4d4d4] px-4 sm:px-8 flex items-center justify-between gap-4 sticky top-0 z-30">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((v) => !v)}
+              className="md:hidden min-h-[44px] px-3 rounded-[8px] border border-[#d4d4d8] text-sm font-medium bg-white cursor-pointer"
+            >
+              {mobileMenuOpen ? 'Tutup' : 'Menu'}
+            </button>
+            <div className="flex items-center gap-2 text-sm sm:text-base">
+              <span className="font-medium text-[#71717b]">Admin</span>
+              <span className="text-[#71717b]">/</span>
+              <h1 className="font-semibold text-[#09090b]">
+                {tabMeta[activeTab].breadcrumb}
+              </h1>
+            </div>
           </div>
 
-          <div className="flex items-center gap-3">
-            {activeTab === 'events' && (
-              <button
-                type="button"
-                onClick={() => setFeedback({ type: 'success', message: 'Formulir tambah acara baru siap dikonfigurasi.' })}
-                className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white transition-colors flex items-center gap-1 shadow-xs"
-              >
-                + Tambah acara
-              </button>
-            )}
-            <div className="flex items-center gap-2 text-xs font-medium text-slate-600 bg-slate-100 px-3 py-1.5 rounded-lg border border-slate-200">
-              <svg className="w-4 h-4 text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
-              </svg>
-              <span>24 Oktober 2026</span>
+          <div className="flex items-center gap-4">
+            <img
+              src="/figma/33b80.svg"
+              alt="Notifikasi"
+              className="size-6 shrink-0"
+            />
+            <div className="hidden sm:flex items-center gap-2 text-base">
+              <span className="text-[#71717b]">Logged in as</span>
+              <span className="font-medium text-black">ADMIN 1</span>
             </div>
-            <Link
-              href="/"
-              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-blue-50 text-blue-600 hover:bg-blue-100 transition-colors"
-            >
-              Lihat Portal Beranda
-            </Link>
           </div>
         </header>
 
-        {/* FEEDBACK TOAST / BANNER ALERT */}
-        {feedback.message && (
-          <div className="px-6 pt-4">
+        {/* Mobile Drawer */}
+        {mobileMenuOpen && (
+          <div className="md:hidden bg-white border-b border-[#d4d4d4] p-4 flex flex-col gap-2">
+            {navItems.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => {
+                  setActiveTab(item.key);
+                  setMobileMenuOpen(false);
+                  if (item.key === 'reports') {
+                    loadReportData(reportEventFilter);
+                  }
+                }}
+                className={`w-full text-left px-3 py-2.5 min-h-[44px] rounded-[8px] text-sm font-medium ${
+                  activeTab === item.key
+                    ? 'bg-[#faf5ff] text-[#09090b]'
+                    : 'text-[#52525c]'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+            <Link
+              href="/login"
+              className="w-full text-left px-3 py-2.5 min-h-[44px] rounded-[8px] text-sm font-medium text-red-600"
+            >
+              Log out
+            </Link>
+          </div>
+        )}
+
+        {/* Main Workspace Content */}
+        <main className="flex-1 p-4 sm:p-8 space-y-5 max-w-[1200px] w-full mx-auto">
+          {/* Feedback Toast */}
+          {feedback.message && (
             <div
-              className={`p-4 rounded-xl flex items-center justify-between border ${
-                feedback.type === 'error'
-                  ? 'bg-red-50 text-red-800 border-red-200'
-                  : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+              role="status"
+              className={`px-4 py-3 rounded-[8px] text-sm font-medium border ${
+                feedback.type === 'success'
+                  ? 'bg-[#dcfce7] border-emerald-300 text-[#15803d]'
+                  : 'bg-[#ffe2e2] border-red-300 text-[#b91c1c]'
               }`}
             >
-              <div className="flex items-center gap-3">
-                {feedback.type === 'error' ? (
-                  <svg className="w-5 h-5 text-red-600 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-                  </svg>
-                ) : (
-                  <svg className="w-5 h-5 text-emerald-600 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                  </svg>
-                )}
-                <span className="text-sm font-medium">{feedback.message}</span>
-              </div>
-              <button
-                onClick={() => setFeedback({ type: '', message: '' })}
-                className="text-slate-400 hover:text-slate-600"
+              {feedback.message}
+            </div>
+          )}
+
+          {/* Event Selector Row */}
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="inline-flex items-center gap-2 bg-white border border-[#e4e4e7] rounded-[8px] px-3.5 py-2.5 shadow-2xs">
+              <img
+                src="/figma/5e72a.svg"
+                alt=""
+                aria-hidden="true"
+                className="size-5 shrink-0"
+              />
+              <label htmlFor="event-selector" className="sr-only">
+                Pilih Acara
+              </label>
+              <select
+                id="event-selector"
+                value={activeTab === 'reports' ? reportEventFilter : String(selectedEventId)}
+                onChange={(e) => {
+                  if (activeTab === 'reports') {
+                    handleReportEventFilterChange(e.target.value);
+                  } else {
+                    handleSelectEventChange(e.target.value);
+                  }
+                }}
+                className="text-sm font-medium text-[#18181b] bg-transparent focus:outline-none focus-visible:ring-2 focus-visible:ring-[#9810fa] rounded cursor-pointer pr-2"
               >
-                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12" />
-                </svg>
+                {activeTab === 'reports' && (
+                  <option value="all">Semua acara</option>
+                )}
+                {events.map((ev) => (
+                  <option key={ev.id} value={String(ev.id)}>
+                    {ev.namaAcara}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {(activeTab === 'events' || activeTab === 'reports') && (
+              <button
+                type="button"
+                onClick={handleStartCreateEvent}
+                className="min-h-[42px] px-4 py-2 bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] rounded-[8px] inline-flex items-center gap-1.5 text-sm font-medium text-[#18181b] cursor-pointer"
+              >
+                <img
+                  src="/figma/cdc39.svg"
+                  alt=""
+                  aria-hidden="true"
+                  className="size-4"
+                />
+                <span>Tambah Acara</span>
               </button>
-            </div>
+            )}
           </div>
-        )}
 
-        {/* ==================================================================== */}
-        {/* TAB 1: MASTER EVENT & KUOTA                                          */}
-        {/* ==================================================================== */}
-        {activeTab === 'events' && (
-          <div className="p-6 space-y-6">
-            {/* 3 Kartu Metrik Kuota */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                    Total Kuota
-                  </span>
-                  <div className="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center">
-                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
-                    </svg>
-                  </div>
-                </div>
-                <div className="text-2xl font-bold text-slate-900">{totalQuotaAll}</div>
-                <p className="text-xs text-slate-500 mt-1">{tickets.length} kategori tiket</p>
-              </div>
-
-              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                    Tiket Terjual
-                  </span>
-                  <div className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
-                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                    </svg>
-                  </div>
-                </div>
-                <div className="text-2xl font-bold text-slate-900">{totalSoldTickets}</div>
-                <p className="text-xs text-slate-500 mt-1">Transaksi dibayar</p>
-              </div>
-
-              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                    Sisa Kuota
-                  </span>
-                  <div className="w-8 h-8 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center">
-                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
-                    </svg>
-                  </div>
-                </div>
-                <div className="text-2xl font-bold text-slate-900">{totalRemainingQuota}</div>
-                <p className="text-xs text-slate-500 mt-1">Diperbarui setelah pembayaran</p>
-              </div>
-            </div>
-
-            {/* Layout Master-Detail Split 65% : 35% */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              {/* Kolom Kiri: Detail Acara & Kategori Tiket dalam Satu Kartu Putih Bersih */}
-              <div className="lg:col-span-8 space-y-5">
-                <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs space-y-6">
-                  {/* Header Acara */}
-                  <div className="flex items-start justify-between gap-4">
-                    <div>
-                      <h2 className="text-xl font-bold tracking-tight text-slate-900">
-                        {eventDetails.namaAcara}
-                      </h2>
-                      <div className="flex flex-wrap items-center gap-4 text-xs text-slate-500 mt-2">
-                        <span className="flex items-center gap-1.5 font-medium">
-                          <svg className="w-4 h-4 text-slate-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
-                          </svg>
-                          24 Okt 2026 · {eventDetails.jamMulai} WIB
-                        </span>
-                        <span className="flex items-center gap-1.5 font-medium">
-                          <svg className="w-4 h-4 text-slate-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z" />
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z" />
-                          </svg>
-                          {eventDetails.lokasi}
-                        </span>
-                      </div>
-                    </div>
-                    <span className="px-3 py-1 rounded-lg text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/60">
-                      {eventDetails.isEventActive ? 'Aktif' : 'Non-aktif'}
-                    </span>
-                  </div>
-
-                  {/* Sub-bagian Tabel: Judul & Tombol Tambah Kategori */}
-                  <div className="border-t border-slate-100 pt-5">
-                    <div className="flex items-center justify-between mb-4">
-                      <h3 className="text-base font-bold text-slate-900">Kategori tiket & kuota</h3>
-                      <button
-                        type="button"
-                        onClick={() => setFeedback({ type: 'success', message: 'Formulir tambah kategori siap dikonfigurasi.' })}
-                        className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-blue-50 text-blue-600 hover:bg-blue-100 transition-colors flex items-center gap-1"
-                      >
-                        + Tambah kategori
-                      </button>
-                    </div>
-
-                    {/* Tabel 6 Kolom Sesuai Mockup */}
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-sm">
-                        <thead className="bg-slate-50 text-slate-600 text-xs uppercase tracking-wider border-y border-slate-200">
-                          <tr>
-                            <th className="px-4 py-3 font-semibold">Kategori</th>
-                            <th className="px-4 py-3 font-semibold">Harga</th>
-                            <th className="px-4 py-3 font-semibold text-center">Kuota</th>
-                            <th className="px-4 py-3 font-semibold text-center">Terjual</th>
-                            <th className="px-4 py-3 font-semibold text-center">Sisa</th>
-                            <th className="px-4 py-3 font-semibold text-right">Aksi</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100">
-                          {tickets.map((t) => {
-                            const isSelected = t.id === Number(selectedTicketId);
-                            const totalKuota = Number(t.total_kuota) || (Number(t.sisa_kuota) + 30);
-                            const soldCount = Math.max(0, totalKuota - Number(t.sisa_kuota));
-                            const isSoldOut = Number(t.sisa_kuota) <= 0;
-
-                            return (
-                              <tr
-                                key={t.id}
-                                className={`transition-colors ${
-                                  isSelected ? 'bg-blue-50/50' : 'hover:bg-slate-50/70'
-                                }`}
-                              >
-                                <td className="px-4 py-3.5">
-                                  <div className="font-bold text-slate-900">{t.tier}</div>
-                                  <div className="mt-1">
-                                    {isSoldOut ? (
-                                      <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600 border border-slate-200">
-                                        Sold out
-                                      </span>
-                                    ) : (
-                                      <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/50">
-                                        Aktif
-                                      </span>
-                                    )}
-                                  </div>
-                                </td>
-                                <td className="px-4 py-3.5 text-slate-600 font-medium">
-                                  {formatRupiah(t.harga)}
-                                </td>
-                                <td className="px-4 py-3.5 text-center text-slate-700 font-medium">
-                                  {totalKuota}
-                                </td>
-                                <td className="px-4 py-3.5 text-center text-slate-700 font-medium">
-                                  {soldCount}
-                                </td>
-                                <td className="px-4 py-3.5 text-center font-bold text-slate-900">
-                                  {t.sisa_kuota}
-                                </td>
-                                <td className="px-4 py-3.5 text-right">
-                                  <div className="flex items-center justify-end gap-2">
-                                    <button
-                                      type="button"
-                                      aria-label={`Edit ${t.tier}`}
-                                      title="Edit kategori tiket"
-                                      onClick={() => handleSelectTicketTier(t.id)}
-                                      className={`p-1.5 rounded-lg transition-colors ${
-                                        isSelected
-                                          ? 'text-blue-700 bg-blue-100'
-                                          : 'text-blue-600 hover:bg-blue-50'
-                                      }`}
-                                    >
-                                      <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" />
-                                      </svg>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      aria-label={`Hapus ${t.tier}`}
-                                      title="Hapus kategori tiket"
-                                      onClick={() => setFeedback({ type: 'error', message: 'Kategori tiket utama tidak dapat dihapus saat acara aktif.' })}
-                                      className="p-1.5 text-red-500 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors"
-                                    >
-                                      <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                                      </svg>
-                                    </button>
-                                  </div>
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-
-                    {/* Alert Info Bawah Tabel Sesuai Mockup */}
-                    <div className="mt-4 p-3.5 bg-blue-50/70 border border-blue-100 rounded-xl text-xs text-blue-700 flex items-center gap-2">
-                      <svg className="w-4 h-4 shrink-0 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-                      </svg>
-                      <span>Kategori dengan kuota habis otomatis tidak dapat dipesan.</span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* Kolom Kanan: Panel Form Ubah Acara & Tiket */}
-              <div className="lg:col-span-4">
-                <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs sticky top-20">
-                  <div className="flex items-center justify-between border-b border-slate-100 pb-3 mb-4">
-                    <div>
-                      <h3 className="font-bold text-slate-900 text-sm">Ubah acara & tiket</h3>
-                      <p className="text-xs text-slate-500">Ubah kuota tiket dan detail acara</p>
-                    </div>
-                    <div className="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center">
-                      <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" />
-                      </svg>
-                    </div>
-                  </div>
-
-                  <form onSubmit={handleUpdateTicketQuota} className="space-y-3.5">
-                    {/* 1. Nama Acara */}
-                    <div>
-                      <label htmlFor="input-event-name" className="block text-xs font-semibold text-slate-700 mb-1">
-                        Nama acara
-                      </label>
-                      <input
-                        id="input-event-name"
-                        type="text"
-                        value={eventDetails.namaAcara}
-                        onChange={(e) => setEventDetails({ ...eventDetails, namaAcara: e.target.value })}
-                        className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+          {/* ================================================================ */}
+          {/* TAB 1: EVENTS (Figma 264:5273) */}
+          {/* ================================================================ */}
+          {activeTab === 'events' && (
+            <div className="space-y-5">
+              {/* 3 Metric Cards */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                {[
+                  {
+                    title: 'Total Kuota',
+                    value: ticketStats.totalKuota,
+                    icon: '/figma/f2484.svg',
+                    rows: ticketStats.totalRows,
+                  },
+                  {
+                    title: 'Sisa Kuota',
+                    value: ticketStats.sisaKuota,
+                    icon: '/figma/6740f.svg',
+                    rows: ticketStats.sisaRows,
+                  },
+                  {
+                    title: 'Tiket Terjual',
+                    value: ticketStats.terjual,
+                    icon: '/figma/f28e1.svg',
+                    rows: ticketStats.terjualRows,
+                  },
+                ].map((card) => (
+                  <div
+                    key={card.title}
+                    className="bg-white border border-[#e4e4e7] rounded-[8px] p-4 shadow-[0_2px_1.25px_rgba(0,0,0,0.06)] space-y-3"
+                  >
+                    <div className="flex items-center gap-2">
+                      <img
+                        src={card.icon}
+                        alt=""
+                        aria-hidden="true"
+                        className="size-5 shrink-0"
                       />
+                      <span className="text-base font-semibold text-[#09090b]">
+                        {card.title}
+                      </span>
                     </div>
-
-                    {/* 2. Tanggal Acara */}
-                    <div>
-                      <label htmlFor="input-event-date" className="block text-xs font-semibold text-slate-700 mb-1">
-                        Tanggal acara
-                      </label>
-                      <input
-                        id="input-event-date"
-                        type="text"
-                        value={eventDetails.tanggalAcaraDisplay}
-                        onChange={(e) => setEventDetails({ ...eventDetails, tanggalAcaraDisplay: e.target.value })}
-                        className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-                      />
+                    <p className="text-[28px] font-bold text-[#09090b] tabular-nums">
+                      {card.value}
+                    </p>
+                    <div className="flex gap-1 h-1.5 w-full overflow-hidden rounded-full bg-[#f4f4f5]">
+                      {card.rows.map((r) =>
+                        r.pctNum > 0 ? (
+                          <div
+                            key={r.label}
+                            style={{ width: `${r.pctNum}%` }}
+                            className={`${r.color} rounded-full`}
+                          />
+                        ) : null
+                      )}
                     </div>
-
-                    {/* 3. Grid: Jam Mulai & Kategori */}
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label htmlFor="input-event-time" className="block text-xs font-semibold text-slate-700 mb-1">
-                          Jam mulai
-                        </label>
-                        <input
-                          id="input-event-time"
-                          type="text"
-                          value={eventDetails.jamMulai}
-                          onChange={(e) => setEventDetails({ ...eventDetails, jamMulai: e.target.value })}
-                          className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-                        />
-                      </div>
-                      <div>
-                        <label htmlFor="select-ticket-tier" className="block text-xs font-semibold text-slate-700 mb-1">
-                          Kategori
-                        </label>
-                        <select
-                          id="select-ticket-tier"
-                          value={selectedTicketId}
-                          onChange={(e) => handleSelectTicketTier(e.target.value)}
-                          className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                    <div className="space-y-1.5 text-xs">
+                      {card.rows.map((r) => (
+                        <div
+                          key={r.label}
+                          className="flex items-center justify-between"
                         >
-                          {tickets.map((t) => (
-                            <option key={t.id} value={t.id}>
-                              {t.tier} ({formatRupiah(t.harga)})
-                            </option>
-                          ))}
-                        </select>
-                      </div>
+                          <div className="flex items-center gap-2 text-[#52525c]">
+                            <span className={`size-2.5 rounded-[2px] ${r.color}`} />
+                            <span>{r.label}</span>
+                          </div>
+                          <span className="font-semibold text-[#09090b]">{r.pct}</span>
+                        </div>
+                      ))}
                     </div>
-
-                    {/* 4. Lokasi */}
-                    <div>
-                      <label htmlFor="input-event-location" className="block text-xs font-semibold text-slate-700 mb-1">
-                        Lokasi
-                      </label>
-                      <input
-                        id="input-event-location"
-                        type="text"
-                        value={eventDetails.lokasi}
-                        onChange={(e) => setEventDetails({ ...eventDetails, lokasi: e.target.value })}
-                        className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-                      />
-                    </div>
-
-                    {/* 5. Grid: Harga Tiket & Total Kuota */}
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label htmlFor="input-ticket-price" className="block text-xs font-semibold text-slate-700 mb-1">
-                          Harga tiket (Rp)
-                        </label>
-                        <input
-                          id="input-ticket-price"
-                          type="number"
-                          value={tickets.find((t) => t.id === Number(selectedTicketId))?.harga || ''}
-                          onChange={(e) => {
-                            const val = Number(e.target.value) || 0;
-                            setTickets((prev) =>
-                              prev.map((t) => (t.id === Number(selectedTicketId) ? { ...t, harga: val } : t))
-                            );
-                          }}
-                          className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-                        />
-                      </div>
-                      <div>
-                        <label htmlFor="input-ticket-quota" className="block text-xs font-semibold text-slate-700 mb-1">
-                          Total kuota tiket
-                        </label>
-                        <input
-                          id="input-ticket-quota"
-                          type="number"
-                          min="0"
-                          value={editTicketQuota}
-                          onChange={(e) => setEditTicketQuota(e.target.value)}
-                          className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-                          required
-                        />
-                      </div>
-                    </div>
-
-                    {/* 6. Switch Toggle: Acara aktif */}
-                    <div className="flex items-center justify-between py-1">
-                      <span className="text-xs font-semibold text-slate-700">Acara aktif</span>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={eventDetails.isEventActive}
-                        onClick={() => setEventDetails((prev) => ({ ...prev, isEventActive: !prev.isEventActive }))}
-                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-blue-600 ${
-                          eventDetails.isEventActive ? 'bg-blue-600' : 'bg-slate-200'
-                        }`}
-                      >
-                        <span
-                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-sm ring-0 transition duration-200 ease-in-out ${
-                            eventDetails.isEventActive ? 'translate-x-5' : 'translate-x-0'
-                          }`}
-                        />
-                      </button>
-                    </div>
-
-                    {/* 7. Tombol Aksi: Simpan perubahan & Batal */}
-                    <div className="pt-2 space-y-2">
-                      <button
-                        type="submit"
-                        aria-label="Simpan Perubahan Kuota"
-                        disabled={isSubmittingTicket}
-                        className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs transition-colors shadow-xs disabled:opacity-50"
-                      >
-                        {isSubmittingTicket ? 'Menyimpan...' : 'Simpan perubahan'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const current = tickets.find((t) => t.id === Number(selectedTicketId));
-                          if (current) setEditTicketQuota(current.sisa_kuota);
-                          setFeedback({ type: 'success', message: 'Perubahan dibatalkan.' });
-                        }}
-                        className="w-full py-2.5 px-4 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-semibold text-xs transition-colors"
-                      >
-                        Batal
-                      </button>
-                    </div>
-                  </form>
-                </div>
+                  </div>
+                ))}
               </div>
-            </div>
-          </div>
-        )}
 
-        {/* ==================================================================== */}
-        {/* TAB 2: MANAJEMEN KATALOG ADD-ON                                      */}
-        {/* ==================================================================== */}
-        {activeTab === 'addons' && (
-          <div className="p-6 space-y-6">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              {/* Kolom Kiri: Tabel Produk Add-on */}
-              <div className="lg:col-span-8 space-y-4">
-                {/* Search Bar & Filter Status */}
-                <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs flex flex-col sm:flex-row gap-3 items-center justify-between">
-                  <div className="relative w-full sm:w-72">
-                    <input
-                      type="text"
-                      placeholder="Cari nama produk add-on..."
-                      value={addonSearch}
-                      onChange={(e) => setAddonSearch(e.target.value)}
-                      className="w-full pl-9 pr-4 py-2 rounded-xl border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-                    />
-                    <svg
-                      className="w-4 h-4 text-slate-400 absolute left-3 top-2.5"
-                      fill="none"
-                      stroke="currentColor"
-                      viewBox="0 0 24 24"
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        strokeWidth="2"
-                        d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
+              {/* Split: Kategori Tiket & Kuota (left) + Detail Acara (right) */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                {/* Table Card */}
+                <section className="lg:col-span-8 bg-white border border-[#e4e4e7] rounded-[8px] p-4 shadow-[0_2px_1.25px_rgba(0,0,0,0.06)] space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <img
+                        src="/figma/99871.svg"
+                        alt=""
+                        aria-hidden="true"
+                        className="size-5 shrink-0"
                       />
-                    </svg>
-                  </div>
-
-                  <div className="flex items-center gap-1.5 w-full sm:w-auto">
-                    <button
-                      type="button"
-                      onClick={() => setAddonFilter('semua')}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                        addonFilter === 'semua'
-                          ? 'bg-blue-600 text-white'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                      }`}
-                    >
-                      Semua
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAddonFilter('tersedia')}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                        addonFilter === 'tersedia'
-                          ? 'bg-blue-600 text-white'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                      }`}
-                    >
-                      Tersedia
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAddonFilter('habis')}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                        addonFilter === 'habis'
-                          ? 'bg-blue-600 text-white'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                      }`}
-                    >
-                      Stok Habis
-                    </button>
-                  </div>
-                </div>
-
-                {/* Tabel Produk Add-on */}
-                <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs">
-                  <div className="p-4 border-b border-slate-100 flex items-center justify-between">
-                    <div>
-                      <h3 className="font-bold text-slate-900 text-sm">Katalog Produk Pendukung</h3>
-                      <p className="text-xs text-slate-500">
-                        Total {filteredAddons.length} produk terdaftar
-                      </p>
+                      <h2 className="text-lg font-semibold text-[#09090b]">
+                        Kategori Tiket &amp; Kuota
+                      </h2>
                     </div>
+                    <button
+                      type="button"
+                      onClick={handleStartAddCategory}
+                      disabled={isCreatingEvent}
+                      className="px-3.5 py-2 bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] rounded-[8px] inline-flex items-center gap-1 text-xs font-medium text-[#18181b] disabled:opacity-50 cursor-pointer"
+                    >
+                      <img
+                        src="/figma/cdc39.svg"
+                        alt=""
+                        aria-hidden="true"
+                        className="size-3.5"
+                      />
+                      <span>Tambah Kategori</span>
+                    </button>
                   </div>
 
-                  <div className="overflow-x-auto">
+                  <div className="overflow-x-auto -mx-2 px-2 py-1">
                     <table className="w-full text-left text-sm">
-                      <thead className="bg-slate-50 text-slate-600 text-xs uppercase tracking-wider border-b border-slate-200">
-                        <tr>
-                          <th className="px-4 py-3 font-semibold">Nama Produk</th>
-                          <th className="px-4 py-3 font-semibold">Harga</th>
-                          <th className="px-4 py-3 font-semibold">Stok</th>
-                          <th className="px-4 py-3 font-semibold">Status</th>
+                      <thead>
+                        <tr className="text-xs text-[#52525c] border-b border-[#f4f4f5]">
+                          <th className="py-2 pr-3 font-medium">Kategori</th>
+                          <th className="py-2 pr-3 font-medium">Harga</th>
+                          <th className="py-2 pr-3 font-medium">Kuota</th>
+                          <th className="py-2 pr-3 font-medium">Terjual</th>
+                          <th className="py-2 pr-3 font-medium">Sisa</th>
+                          <th className="py-2 pr-3 font-medium">Status</th>
+                          <th className="py-2 font-medium text-right">Aksi</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {filteredAddons.length === 0 ? (
-                          <tr>
-                            <td colSpan="4" className="text-center py-8 text-xs text-slate-500">
-                              Tidak ada produk yang cocok dengan pencarian atau filter.
-                            </td>
-                          </tr>
-                        ) : (
-                          filteredAddons.map((item) => {
-                            const isOutOfStock = Number(item.stok) <= 0;
+                      <tbody className="divide-y divide-[#f4f4f5]">
+                        {tickets.map((t) => {
+                          const total =
+                            t.total_kuota !== undefined && t.total_kuota !== null
+                              ? Number(t.total_kuota)
+                              : Number(t.sisa_kuota);
+                          const sisa = Number(t.sisa_kuota) || 0;
+                          const terjual = Math.max(0, total - sisa);
+                          const isSoldOut = sisa <= 0;
+                          const isRowEditing = editingTicketId === t.id;
+
+                          if (isRowEditing) {
+                            const draftSisa = Math.max(
+                              0,
+                              (Number(editTicketDraft.total_kuota) || 0) - editTicketDraft.terjual
+                            );
+                            const handleInlineKeyDown = (e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                handleSaveInlineTicketEdit(t.id);
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                handleCancelInlineTicketEdit();
+                              }
+                            };
+
                             return (
-                              <tr key={item.id} className="hover:bg-slate-50/70 transition-colors">
-                                <td className="px-4 py-3.5 font-bold text-slate-900">
-                                  {item.nama_item}
+                              <tr key={t.id} className="bg-[#faf5ff]/70">
+                                <td className="py-2.5 pl-1.5 pr-2.5">
+                                  <input
+                                    type="text"
+                                    aria-label="Edit nama kategori"
+                                    value={editTicketDraft.tier}
+                                    onChange={(e) =>
+                                      setEditTicketDraft((prev) => ({
+                                        ...prev,
+                                        tier: e.target.value,
+                                      }))
+                                    }
+                                    onKeyDown={handleInlineKeyDown}
+                                    className="w-full min-w-[100px] px-2.5 py-1.5 rounded-[6px] border border-[#d4d4d8] bg-white text-sm text-[#18181b] focus:border-[#a1a1aa]"
+                                  />
                                 </td>
-                                <td className="px-4 py-3.5 text-slate-600">
-                                  {formatRupiah(item.harga)}
+                                <td className="py-2.5 pr-2.5">
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    aria-label="Edit harga tiket"
+                                    value={editTicketDraft.harga}
+                                    onChange={(e) =>
+                                      setEditTicketDraft((prev) => ({
+                                        ...prev,
+                                        harga: e.target.value,
+                                      }))
+                                    }
+                                    onKeyDown={handleInlineKeyDown}
+                                    className="w-28 px-2.5 py-1.5 rounded-[6px] border border-[#d4d4d8] bg-white text-sm text-[#18181b] focus:border-[#a1a1aa]"
+                                  />
                                 </td>
-                                <td className="px-4 py-3.5 font-semibold text-slate-800">
-                                  {item.stok} unit
+                                <td className="py-2.5 pr-2.5">
+                                  <input
+                                    type="number"
+                                    min={editTicketDraft.terjual}
+                                    aria-label="Edit kuota tiket"
+                                    value={editTicketDraft.total_kuota}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      const num = Number(val) || 0;
+                                      setEditTicketDraft((prev) => ({
+                                        ...prev,
+                                        total_kuota: val,
+                                        sisa_kuota: Math.max(0, num - prev.terjual),
+                                      }));
+                                    }}
+                                    onKeyDown={handleInlineKeyDown}
+                                    className="w-20 px-2.5 py-1.5 rounded-[6px] border border-[#d4d4d8] bg-white text-sm text-[#18181b] focus:border-[#a1a1aa]"
+                                  />
                                 </td>
-                                <td className="px-4 py-3.5">
-                                  {isOutOfStock ? (
-                                    <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-red-100 text-red-700">
-                                      Habis
-                                    </span>
-                                  ) : (
-                                    <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-700">
-                                      Tersedia
-                                    </span>
-                                  )}
+                                <td className="py-2.5 pr-3 text-[#52525c]">
+                                  {editTicketDraft.terjual}
+                                </td>
+                                <td className="py-2.5 pr-3 text-[#52525c]">{draftSisa}</td>
+                                <td className="py-2.5 pr-3">
+                                  <span
+                                    className={`inline-flex px-2 py-0.5 rounded-[4px] text-xs font-medium ${
+                                      draftSisa <= 0
+                                        ? 'bg-[#e4e4e7] text-[#3f3f47]'
+                                        : 'bg-[#dcfce7] text-[#15803d]'
+                                    }`}
+                                  >
+                                    {draftSisa <= 0 ? 'Sold Out' : 'Aktif'}
+                                  </span>
+                                </td>
+                                <td className="py-2.5 pr-1.5 text-right">
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={isSavingTicketRow}
+                                      onClick={() => handleSaveInlineTicketEdit(t.id)}
+                                      aria-label={`Simpan ${t.tier}`}
+                                      className="px-2.5 py-1 rounded-[6px] bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] text-xs font-medium text-[#09090b] disabled:opacity-50 cursor-pointer"
+                                    >
+                                      {isSavingTicketRow ? '...' : 'Simpan'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={handleCancelInlineTicketEdit}
+                                      aria-label={`Batal ubah ${t.tier}`}
+                                      className="px-2 py-1 rounded-[6px] bg-white hover:bg-zinc-50 border border-[#d4d4d8] text-xs font-medium text-[#52525c] cursor-pointer"
+                                    >
+                                      Batal
+                                    </button>
+                                  </div>
                                 </td>
                               </tr>
                             );
-                          })
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  <div className="p-3.5 bg-blue-50/40 border-t border-slate-100 flex items-center gap-2 text-xs text-blue-700">
-                    <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-                    </svg>
-                    <span>Produk dengan stok habis tidak dapat ditambahkan ke keranjang pesanan kasir maupun online.</span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Kolom Kanan: Panel Form Tambah Add-on */}
-              <div className="lg:col-span-4">
-                <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs sticky top-20">
-                  <div className="border-b border-slate-100 pb-3 mb-4">
-                    <h3 className="font-bold text-slate-900 text-sm">Tambah Produk Add-on</h3>
-                    <p className="text-xs text-slate-500">Daftarkan makanan, minuman, atau merchandise</p>
-                  </div>
-
-                  <form onSubmit={handleAddAddon} className="space-y-4">
-                    <div>
-                      <label htmlFor="input-addon-name" className="block text-xs font-semibold text-slate-700 mb-1">
-                        Nama Produk
-                      </label>
-                      <input
-                        id="input-addon-name"
-                        type="text"
-                        placeholder="Contoh: Popcorn Balado"
-                        value={newAddon.nama_item}
-                        onChange={(e) => setNewAddon({ ...newAddon, nama_item: e.target.value })}
-                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-                        required
-                      />
-                    </div>
-
-                    <div>
-                      <label htmlFor="input-addon-price" className="block text-xs font-semibold text-slate-700 mb-1">
-                        Harga (Rp)
-                      </label>
-                      <input
-                        id="input-addon-price"
-                        type="number"
-                        min="0"
-                        placeholder="Contoh: 15000"
-                        value={newAddon.harga}
-                        onChange={(e) => setNewAddon({ ...newAddon, harga: e.target.value })}
-                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-                        required
-                      />
-                    </div>
-
-                    <div>
-                      <label htmlFor="input-addon-stock" className="block text-xs font-semibold text-slate-700 mb-1">
-                        Stok Awal
-                      </label>
-                      <input
-                        id="input-addon-stock"
-                        type="number"
-                        min="0"
-                        placeholder="Contoh: 50"
-                        value={newAddon.stok}
-                        onChange={(e) => setNewAddon({ ...newAddon, stok: e.target.value })}
-                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-                        required
-                      />
-                    </div>
-
-                    <div className="pt-2">
-                      <button
-                        type="submit"
-                        disabled={isSubmittingAddon}
-                        className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm transition-colors shadow-xs disabled:opacity-50"
-                      >
-                        {isSubmittingAddon ? 'Menyimpan...' : 'Simpan Produk Baru'}
-                      </button>
-                    </div>
-                  </form>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* ==================================================================== */}
-        {/* TAB 3: MANAJEMEN VOUCHER PROMO                                       */}
-        {/* ==================================================================== */}
-        {activeTab === 'promos' && (
-          <div className="p-6 space-y-6">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              {/* Kolom Kiri: Tabel Voucher Promo */}
-              <div className="lg:col-span-8 space-y-4">
-                {/* Filter Status Promo */}
-                <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs flex items-center justify-between">
-                  <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                    Filter Promo:
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setPromoFilter('semua')}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                        promoFilter === 'semua'
-                          ? 'bg-blue-600 text-white'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                      }`}
-                    >
-                      Semua
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPromoFilter('aktif')}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                        promoFilter === 'aktif'
-                          ? 'bg-blue-600 text-white'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                      }`}
-                    >
-                      Aktif
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPromoFilter('habis')}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                        promoFilter === 'habis'
-                          ? 'bg-blue-600 text-white'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                      }`}
-                    >
-                      Berakhir / Habis
-                    </button>
-                  </div>
-                </div>
-
-                {/* Tabel Promo */}
-                <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs">
-                  <div className="p-4 border-b border-slate-100 flex items-center justify-between">
-                    <div>
-                      <h3 className="font-bold text-slate-900 text-sm">Daftar Voucher Promo</h3>
-                      <p className="text-xs text-slate-500">Potongan harga dan masa berlaku</p>
-                    </div>
-                  </div>
-
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-sm">
-                      <thead className="bg-slate-50 text-slate-600 text-xs uppercase tracking-wider border-b border-slate-200">
-                        <tr>
-                          <th className="px-4 py-3 font-semibold">Kode Promo</th>
-                          <th className="px-4 py-3 font-semibold">Potongan</th>
-                          <th className="px-4 py-3 font-semibold">Berakhir</th>
-                          <th className="px-4 py-3 font-semibold">Sisa Kuota</th>
-                          <th className="px-4 py-3 font-semibold">Status</th>
-                          <th className="px-4 py-3 font-semibold text-right">Aksi</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {filteredPromos.map((p) => {
-                          const isSelected = p.kode_promo === selectedPromoCode;
-                          const expDate = p.tanggal_kadaluarsa ? String(p.tanggal_kadaluarsa).split('T')[0] : '';
-                          const isExpired = expDate ? expDate < CURRENT_EVENT_DATE : false;
-                          const isOutOfQuota = Number(p.kuota_promo) <= 0;
-                          const isInactive = isExpired || isOutOfQuota;
+                          }
 
                           return (
-                            <tr
-                              key={p.kode_promo}
-                              className={`transition-colors ${
-                                isSelected ? 'bg-blue-50/60' : 'hover:bg-slate-50/70'
-                              }`}
-                            >
-                              <td className="px-4 py-3.5">
-                                <span className="font-mono font-bold text-slate-900 bg-slate-100 px-2 py-1 rounded-md border border-slate-200">
-                                  {p.kode_promo}
-                                </span>
+                            <tr key={t.id} className="hover:bg-zinc-50">
+                              <td className="py-3 pr-3 font-medium text-[#09090b]">
+                                {t.tier}
                               </td>
-                              <td className="px-4 py-3.5 font-semibold text-blue-600">
-                                {formatRupiah(p.nominal_potongan)}
+                              <td className="py-3 pr-3 font-medium text-[#18181b]">
+                                Rp {formatAngka(t.harga)}
                               </td>
-                              <td className="px-4 py-3.5 text-slate-600">
-                                {formatTanggal(p.tanggal_kadaluarsa)}
-                              </td>
-                              <td className="px-4 py-3.5 font-semibold text-slate-800">
-                                {p.kuota_promo} tiket
-                              </td>
-                              <td className="px-4 py-3.5">
-                                {isInactive ? (
-                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-red-100 text-red-700">
-                                    {isExpired ? 'Kadaluarsa' : 'Habis'}
-                                  </span>
-                                ) : (
-                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-700">
-                                    Aktif
-                                  </span>
-                                )}
-                              </td>
-                              <td className="px-4 py-3.5 text-right">
-                                <button
-                                  type="button"
-                                  onClick={() => setSelectedPromoCode(p.kode_promo)}
-                                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                                    isSelected
-                                      ? 'bg-blue-600 text-white'
-                                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                              <td className="py-3 pr-3 text-[#52525c]">{total}</td>
+                              <td className="py-3 pr-3 text-[#52525c]">{terjual}</td>
+                              <td className="py-3 pr-3 text-[#52525c]">{sisa}</td>
+                              <td className="py-3 pr-3">
+                                <span
+                                  className={`inline-flex px-2 py-0.5 rounded-[4px] text-xs font-medium ${
+                                    isSoldOut
+                                      ? 'bg-[#e4e4e7] text-[#3f3f47]'
+                                      : 'bg-[#dcfce7] text-[#15803d]'
                                   }`}
                                 >
-                                  Detail
-                                </button>
+                                  {isSoldOut ? 'Sold Out' : 'Aktif'}
+                                </span>
+                              </td>
+                              <td className="py-3 text-right">
+                                <div className="inline-flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleStartInlineTicketEdit(t)}
+                                    aria-label={`Ubah ${t.tier}`}
+                                    className="p-1 rounded hover:bg-purple-50 cursor-pointer"
+                                  >
+                                    <img
+                                      src="/figma/f5f0e.svg"
+                                      alt=""
+                                      aria-hidden="true"
+                                      className="size-4"
+                                    />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteTicketCategory(t)}
+                                    aria-label={`Hapus ${t.tier}`}
+                                    className="p-1 rounded hover:bg-red-50 cursor-pointer"
+                                  >
+                                    <img
+                                      src="/figma/0267e.svg"
+                                      alt=""
+                                      aria-hidden="true"
+                                      className="size-4"
+                                    />
+                                  </button>
+                                </div>
                               </td>
                             </tr>
                           );
                         })}
+
+                        {/* Baris kotak input kosong untuk + Tambah Kategori tepat di bawah jenis tiket paling bawah */}
+                        {isAddingCategory && (
+                          <tr className="bg-[#faf5ff]/50">
+                            <td className="py-2.5 pl-1.5 pr-2.5">
+                              <input
+                                ref={newCategoryInputRef}
+                                id="new-category-tier"
+                                type="text"
+                                aria-label="Nama kategori baru"
+                                placeholder="Nama kategori..."
+                                value={newCategoryDraft.tier}
+                                onChange={(e) =>
+                                  setNewCategoryDraft((prev) => ({
+                                    ...prev,
+                                    tier: e.target.value,
+                                  }))
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    handleSaveNewCategory();
+                                  } else if (e.key === 'Escape') {
+                                    e.preventDefault();
+                                    handleCancelAddCategory();
+                                  }
+                                }}
+                                className="w-full min-w-[110px] px-2.5 py-1.5 rounded-[6px] border border-[#d4d4d8] bg-white text-sm text-[#18181b] placeholder:text-[#71717b] focus:border-[#a1a1aa]"
+                              />
+                            </td>
+                            <td className="py-2.5 pr-2.5">
+                              <input
+                                type="number"
+                                min="0"
+                                aria-label="Harga kategori baru"
+                                placeholder="Harga (Rp)"
+                                value={newCategoryDraft.harga}
+                                onChange={(e) =>
+                                  setNewCategoryDraft((prev) => ({
+                                    ...prev,
+                                    harga: e.target.value,
+                                  }))
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    handleSaveNewCategory();
+                                  } else if (e.key === 'Escape') {
+                                    e.preventDefault();
+                                    handleCancelAddCategory();
+                                  }
+                                }}
+                                className="w-28 px-2.5 py-1.5 rounded-[6px] border border-[#d4d4d8] bg-white text-sm text-[#18181b] placeholder:text-[#71717b] focus:border-[#a1a1aa]"
+                              />
+                            </td>
+                            <td className="py-2.5 pr-2.5">
+                              <input
+                                type="number"
+                                min="0"
+                                aria-label="Kuota kategori baru"
+                                placeholder="Kuota"
+                                value={newCategoryDraft.kuota}
+                                onChange={(e) =>
+                                  setNewCategoryDraft((prev) => ({
+                                    ...prev,
+                                    kuota: e.target.value,
+                                  }))
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    handleSaveNewCategory();
+                                  } else if (e.key === 'Escape') {
+                                    e.preventDefault();
+                                    handleCancelAddCategory();
+                                  }
+                                }}
+                                className="w-20 px-2.5 py-1.5 rounded-[6px] border border-[#d4d4d8] bg-white text-sm text-[#18181b] placeholder:text-[#71717b] focus:border-[#a1a1aa]"
+                              />
+                            </td>
+                            <td className="py-2.5 pr-3 text-[#52525c]">0</td>
+                            <td className="py-2.5 pr-3 text-[#52525c]">
+                              {Math.max(0, Number(newCategoryDraft.kuota) || 0)}
+                            </td>
+                            <td className="py-2.5 pr-3">
+                              <span className="inline-flex px-2 py-0.5 rounded-[4px] text-xs font-medium bg-[#f3e8ff] text-[#9810fa]">
+                                Baru
+                              </span>
+                            </td>
+                            <td className="py-2.5 pr-1.5 text-right">
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={isSavingNewCategory}
+                                  onClick={handleSaveNewCategory}
+                                  aria-label="Simpan kategori baru"
+                                  className="px-2.5 py-1 rounded-[6px] bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] text-xs font-medium text-[#09090b] disabled:opacity-50 cursor-pointer"
+                                >
+                                  {isSavingNewCategory ? '...' : 'Simpan'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={handleCancelAddCategory}
+                                  aria-label="Batal tambah kategori"
+                                  className="px-2 py-1 rounded-[6px] bg-white hover:bg-zinc-50 border border-[#d4d4d8] text-xs font-medium text-[#52525c] cursor-pointer"
+                                >
+                                  Batal
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
                       </tbody>
                     </table>
                   </div>
+                </section>
 
-                  {/* Detail Kuota Promo Terpilih */}
-                  {currentPromo && (
-                    <div className="p-4 bg-slate-50/80 border-t border-slate-200">
-                      <div className="flex items-center justify-between mb-2">
-                        <span className="text-xs font-bold text-slate-700">
-                          Detail Pemakaian Voucher: <span className="text-blue-600 font-mono">{currentPromo.kode_promo}</span>
-                        </span>
-                        <span className="text-xs text-slate-500">
-                          Diskon: {formatRupiah(currentPromo.nominal_potongan)}
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-3 gap-3 text-center">
-                        <div className="bg-white p-2.5 rounded-xl border border-slate-200">
-                          <p className="text-[11px] text-slate-500">Kuota Awal</p>
-                          <p className="text-base font-bold text-slate-800">{currentPromo.total_kuota || 100}</p>
-                        </div>
-                        <div className="bg-white p-2.5 rounded-xl border border-slate-200">
-                          <p className="text-[11px] text-slate-500">Terpakai</p>
-                          <p className="text-base font-bold text-slate-800">
-                            {Math.max(0, (currentPromo.total_kuota || 100) - Number(currentPromo.kuota_promo))}
-                          </p>
-                        </div>
-                        <div className="bg-white p-2.5 rounded-xl border border-slate-200">
-                          <p className="text-[11px] text-slate-500">Sisa Kuota</p>
-                          <p className="text-base font-bold text-emerald-600">{currentPromo.kuota_promo}</p>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {/* Kolom Kanan: Panel Form Tambah Promo */}
-              <div className="lg:col-span-4">
-                <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs sticky top-20">
-                  <div className="border-b border-slate-100 pb-3 mb-4">
-                    <h3 className="font-bold text-slate-900 text-sm">Tambah Voucher Promo</h3>
-                    <p className="text-xs text-slate-500">Buat kode diskon baru untuk pembeli</p>
+                {/* Right Detail Acara Form (Khusus Metadata Acara, tanpa Harga/Kuota Tiket) */}
+                <form
+                  onSubmit={handleSaveEventDetails}
+                  className="lg:col-span-4 bg-white border border-[#e4e4e7] rounded-[8px] p-4 shadow-[0_2px_1.25px_rgba(0,0,0,0.06)] space-y-4"
+                >
+                  <div className="flex items-center gap-2">
+                    <img
+                      src="/figma/60326.svg"
+                      alt=""
+                      aria-hidden="true"
+                      className="size-5"
+                    />
+                    <h2 className="text-lg font-semibold text-[#09090b]">
+                      {isCreatingEvent ? 'Tambah Acara Baru' : 'Detail Acara'}
+                    </h2>
                   </div>
 
-                  <form onSubmit={handleAddPromo} className="space-y-4">
+                  <div className="space-y-3 text-sm">
                     <div>
-                      <label htmlFor="input-promo-code" className="block text-xs font-semibold text-slate-700 mb-1">
-                        Kode Promo
+                      <label htmlFor="nama-acara" className="block text-xs text-[#52525c] mb-1">
+                        Nama Acara
                       </label>
                       <input
-                        id="input-promo-code"
+                        ref={eventNameInputRef}
+                        id="nama-acara"
                         type="text"
-                        placeholder="Contoh: TAWA25"
-                        value={newPromo.kode_promo}
+                        disabled={!isEditingEvent}
+                        placeholder="Contoh: Stand-Up Night Purwokerto Vol. 2"
+                        value={eventDetails.namaAcara}
                         onChange={(e) =>
-                          setNewPromo({ ...newPromo, kode_promo: e.target.value.toUpperCase() })
+                          setEventDetails((prev) => ({
+                            ...prev,
+                            namaAcara: e.target.value,
+                          }))
                         }
-                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-                        required
+                        className="w-full px-3.5 py-2.5 rounded-[8px] border border-[#d4d4d8] bg-[#e4e4e7]/60 disabled:text-[#52525c] enabled:bg-white text-[#18181b] placeholder:text-[#71717b] focus:border-[#9810fa] focus:ring-1 focus:ring-[#9810fa] focus:outline-none"
                       />
                     </div>
 
                     <div>
-                      <label htmlFor="input-promo-discount" className="block text-xs font-semibold text-slate-700 mb-1">
-                        Nominal Potongan (Rp)
+                      <label htmlFor="tanggal-acara" className="block text-xs text-[#52525c] mb-1">
+                        Tanggal acara
                       </label>
-                      <input
-                        id="input-promo-discount"
-                        type="number"
-                        min="0"
-                        placeholder="Contoh: 15000"
-                        value={newPromo.nominal_potongan}
-                        onChange={(e) =>
-                          setNewPromo({ ...newPromo, nominal_potongan: e.target.value })
+                      <CalendarDateInput
+                        id="tanggal-acara"
+                        disabled={!isEditingEvent}
+                        onBeforeOpen={() => setIsEditingEvent(true)}
+                        value={eventDetails.tanggalAcara}
+                        onChange={(val) =>
+                          setEventDetails((prev) => ({
+                            ...prev,
+                            tanggalAcara: val,
+                          }))
                         }
-                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-                        required
                       />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label htmlFor="jam-mulai" className="block text-xs text-[#52525c] mb-1">
+                          Jam Mulai
+                        </label>
+                        <input
+                          id="jam-mulai"
+                          type="text"
+                          disabled={!isEditingEvent}
+                          placeholder="19.00"
+                          value={eventDetails.jamMulai}
+                          onChange={(e) =>
+                            setEventDetails((prev) => ({
+                              ...prev,
+                              jamMulai: e.target.value,
+                            }))
+                          }
+                          className="w-full px-3.5 py-2.5 rounded-[8px] border border-[#d4d4d8] bg-[#e4e4e7]/60 enabled:bg-white text-[#18181b] placeholder:text-[#71717b] focus:border-[#9810fa] focus:ring-1 focus:ring-[#9810fa] focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="lokasi-acara" className="block text-xs text-[#52525c] mb-1">
+                          Lokasi
+                        </label>
+                        <input
+                          id="lokasi-acara"
+                          type="text"
+                          disabled={!isEditingEvent}
+                          placeholder="Contoh: Purwokerto"
+                          value={eventDetails.lokasi}
+                          onChange={(e) =>
+                            setEventDetails((prev) => ({
+                              ...prev,
+                              lokasi: e.target.value,
+                            }))
+                          }
+                          className="w-full px-3.5 py-2.5 rounded-[8px] border border-[#d4d4d8] bg-[#e4e4e7]/60 enabled:bg-white text-[#18181b] placeholder:text-[#71717b] focus:border-[#9810fa] focus:ring-1 focus:ring-[#9810fa] focus:outline-none"
+                        />
+                      </div>
                     </div>
 
                     <div>
-                      <label htmlFor="input-promo-quota" className="block text-xs font-semibold text-slate-700 mb-1">
-                        Kuota Pemakaian
-                      </label>
+                      <span className="block text-xs text-[#52525c] mb-1">
+                        Banner <span className="text-red-600">*</span>
+                      </span>
                       <input
-                        id="input-promo-quota"
-                        type="number"
-                        min="1"
-                        placeholder="Contoh: 50"
-                        value={newPromo.kuota_promo}
-                        onChange={(e) => setNewPromo({ ...newPromo, kuota_promo: e.target.value })}
-                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-                        required
+                        ref={bannerFileInputRef}
+                        id="event-banner-upload"
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        aria-label="Unggah banner acara"
+                        onChange={handleBannerFileChange}
+                        className="sr-only"
                       />
-                    </div>
-
-                    <div>
-                      <label htmlFor="input-promo-expiry" className="block text-xs font-semibold text-slate-700 mb-1">
-                        Tanggal Berakhir
-                      </label>
-                      <input
-                        id="input-promo-expiry"
-                        type="date"
-                        value={newPromo.tanggal_kadaluarsa}
-                        onChange={(e) =>
-                          setNewPromo({ ...newPromo, tanggal_kadaluarsa: e.target.value })
-                        }
-                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-                        required
-                      />
-                    </div>
-
-                    <div className="pt-2">
-                      <button
-                        type="submit"
-                        disabled={isSubmittingPromo}
-                        className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm transition-colors shadow-xs disabled:opacity-50"
+                      <div
+                        className={`flex items-center justify-between gap-2 px-3 py-2 rounded-[8px] border ${
+                          !String(eventDetails.bannerName || '').trim()
+                            ? 'border-amber-300 bg-[#fffbeb]'
+                            : 'border-[#d4d4d8] bg-[#e4e4e7]/50'
+                        }`}
                       >
-                        {isSubmittingPromo ? 'Menyimpan...' : 'Simpan Kode Promo'}
+                        <div className="flex items-center gap-2 min-w-0">
+                          <img
+                            src="/figma/d6b55.svg"
+                            alt=""
+                            aria-hidden="true"
+                            className="size-4 shrink-0"
+                          />
+                          <span className="text-xs text-[#52525c] truncate">
+                            {formatBannerDisplayName(eventDetails.bannerName)}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={uploadingBanner}
+                          onClick={() => {
+                            if (!isCreatingEvent && !isEditingEvent) {
+                              setIsEditingEvent(true);
+                            }
+                            bannerFileInputRef.current?.click();
+                          }}
+                          className="inline-flex items-center gap-1 min-h-[32px] px-2.5 py-1 rounded-[6px] bg-white hover:bg-zinc-50 border border-[#d4d4d8] text-xs font-medium text-[#18181b] shrink-0 cursor-pointer disabled:opacity-50"
+                        >
+                          <img
+                            src="/figma/698f2.svg"
+                            alt=""
+                            aria-hidden="true"
+                            className="size-3.5"
+                          />
+                          <span>{uploadingBanner ? 'Mengunggah...' : 'Upload'}</span>
+                        </button>
+                      </div>
+                      {resolveBannerUrl(eventDetails.bannerName) && (
+                        <div className="mt-2 rounded-[8px] overflow-hidden border border-[#e4e4e7] bg-[#f4f4f5] aspect-[16/6]">
+                          <img
+                            src={resolveBannerUrl(eventDetails.bannerName)}
+                            alt={`Pratinjau banner ${eventDetails.namaAcara || 'acara'}`}
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between pt-1">
+                      <span className="text-xs font-medium text-[#18181b]">
+                        Acara aktif
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={eventDetails.isEventActive}
+                        onClick={() =>
+                          setEventDetails((prev) => ({
+                            ...prev,
+                            isEventActive: !prev.isEventActive,
+                          }))
+                        }
+                        className={`w-12 h-6 rounded-full p-0.5 transition-colors cursor-pointer ${
+                          eventDetails.isEventActive
+                            ? 'bg-[#3b82f6] flex justify-end'
+                            : 'bg-[#d4d4d8] flex justify-start'
+                        }`}
+                      >
+                        <span className="size-5 rounded-full bg-white shadow-xs block" />
                       </button>
                     </div>
-                  </form>
-                </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isEditingEvent || isCreatingEvent) {
+                          handleCancelEventEdit();
+                        } else {
+                          setIsEditingEvent(true);
+                        }
+                      }}
+                      className="min-h-[44px] px-4 py-2 bg-white hover:bg-zinc-50 border border-[#e4e4e7] rounded-[8px] inline-flex items-center justify-center gap-1.5 text-sm font-medium text-[#18181b] cursor-pointer"
+                    >
+                      <img
+                        src="/figma/1531b.svg"
+                        alt=""
+                        aria-hidden="true"
+                        className="size-4"
+                      />
+                      <span>{isEditingEvent || isCreatingEvent ? 'Batal' : 'Edit'}</span>
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={isSubmittingEvent}
+                      className="min-h-[44px] px-4 py-2 bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] rounded-[8px] inline-flex items-center justify-center gap-1.5 text-sm font-medium text-[#09090b] disabled:opacity-50 cursor-pointer"
+                    >
+                      <img
+                        src="/figma/264f8.svg"
+                        alt=""
+                        aria-hidden="true"
+                        className="size-4"
+                      />
+                      <span>{isSubmittingEvent ? 'Menyimpan...' : 'Simpan'}</span>
+                    </button>
+                  </div>
+                </form>
               </div>
             </div>
-          </div>
-        )}
+          )}
 
-        {/* ==================================================================== */}
-        {/* TAB 4: LAPORAN PENJUALAN                                             */}
-        {/* ==================================================================== */}
-        {activeTab === 'reports' && (
-          <div className="p-6 space-y-6">
-            {/* Header Filter Bar Laporan */}
-            <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs flex flex-col sm:flex-row items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                  Metode:
-                </span>
-                <select
-                  value={reportMethodFilter}
-                  onChange={(e) => setReportMethodFilter(e.target.value)}
-                  className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
-                >
-                  <option value="semua">Semua Metode</option>
-                  <option value="CASH">CASH (Tunai)</option>
-                  <option value="QRIS">QRIS Dinamis</option>
-                </select>
-              </div>
-
-              <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
-                <button
-                  type="button"
-                  onClick={() => window.print()}
-                  className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition-colors"
-                >
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth="2"
-                      d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"
+          {/* ================================================================ */}
+          {/* TAB 2: KATALOG ADD-ON (Figma 266:6484) */}
+          {/* ================================================================ */}
+          {activeTab === 'addons' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+              {/* Left Table */}
+              <section className="lg:col-span-8 bg-white border border-[#e4e4e7] rounded-[8px] p-4 shadow-[0_2px_1.25px_rgba(0,0,0,0.06)] space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <img
+                      src="/figma/99871.svg"
+                      alt=""
+                      aria-hidden="true"
+                      className="size-5 shrink-0"
                     />
-                  </svg>
-                  <span>Ekspor / Cetak Laporan</span>
-                </button>
-              </div>
-            </div>
-
-            {/* 4 Kartu Metrik Ringkasan Omzet */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                    Penjualan Bersih
-                  </span>
-                  <div className="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center">
-                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-                    </svg>
+                    <h2 className="text-lg font-semibold text-[#09090b]">
+                      Katalog Produk Add-on
+                    </h2>
                   </div>
-                </div>
-                <div className="text-xl font-bold text-slate-900">
-                  {formatRupiah(reportSummary.totalRevenue)}
-                </div>
-                <p className="text-xs text-slate-500 mt-1">Akumulasi transaksi PAID</p>
-              </div>
-
-              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                    Transaksi Dibayar
-                  </span>
-                  <div className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
-                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                    </svg>
-                  </div>
-                </div>
-                <div className="text-xl font-bold text-slate-900">
-                  {reportSummary.totalTransactions}
-                </div>
-                <p className="text-xs text-slate-500 mt-1">Faktur sukses selesai</p>
-              </div>
-
-              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                    Tiket Terjual
-                  </span>
-                  <div className="w-8 h-8 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center">
-                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 5v2m0 4v2m0 4v2M5 5a2 2 0 00-2 2v3a2 2 0 110 4v3a2 2 0 002 2h14a2 2 0 002-2v-3a2 2 0 110-4V7a2 2 0 00-2-2H5z" />
-                    </svg>
-                  </div>
-                </div>
-                <div className="text-xl font-bold text-slate-900">
-                  {reportSummary.totalTicketsSold}
-                </div>
-                <p className="text-xs text-slate-500 mt-1">Total kursi terkonfirmasi</p>
-              </div>
-
-              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                    Penjualan Add-on
-                  </span>
-                  <div className="w-8 h-8 rounded-lg bg-purple-50 text-purple-600 flex items-center justify-center">
-                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M16 11V7a4 4 0 00-8 0v4M5 9h14l1 12H4L5 9z" />
-                    </svg>
-                  </div>
-                </div>
-                <div className="text-xl font-bold text-slate-900">
-                  {formatRupiah(reportSummary.addonRevenue || 450000)}
-                </div>
-                <p className="text-xs text-slate-500 mt-1">Snack dan merchandise</p>
-              </div>
-            </div>
-
-            {/* Area Tengah: Grafik Batang Omzet & Penjualan per Kategori */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              {/* Grafik Batang Omzet Harian */}
-              <div className="lg:col-span-7 bg-white p-5 rounded-2xl border border-slate-200 shadow-xs">
-                <div className="border-b border-slate-100 pb-3 mb-4 flex items-center justify-between">
-                  <div>
-                    <h3 className="font-bold text-slate-900 text-sm">Grafik Penjualan Harian</h3>
-                    <p className="text-xs text-slate-500">Omzet 7 hari terakhir</p>
-                  </div>
+                  <input
+                    type="text"
+                    value={addonSearch}
+                    onChange={(e) => setAddonSearch(e.target.value)}
+                    placeholder="Cari nama produk add-on..."
+                    className="px-3 py-1.5 bg-[#f4f4f5] border border-[#e4e4e7] rounded-[8px] text-xs text-[#09090b] placeholder:text-[#71717b] focus:border-[#9810fa] focus:outline-none"
+                  />
                 </div>
 
-                <div className="h-56 flex items-end justify-between gap-2 pt-6 px-2">
-                  {reportSummary.dailyRevenue && reportSummary.dailyRevenue.map((d, idx) => {
-                    const omzetNum = Number(d.omzet) || 0;
-                    const heightPercent = Math.max(12, Math.round((omzetNum / maxDailyOmzet) * 100));
-                    return (
-                      <div key={idx} className="flex-1 flex flex-col items-center h-full justify-end group">
-                        {/* Tooltip Hover */}
-                        <div className="opacity-0 group-hover:opacity-100 transition-opacity bg-slate-900 text-white text-[10px] py-1 px-1.5 rounded-md mb-1.5 whitespace-nowrap pointer-events-none shadow-md">
-                          {formatRupiah(omzetNum)} ({d.jumlah_transaksi} trx)
-                        </div>
-                        {/* Batang Bar */}
-                        <div
-                          style={{ height: `${heightPercent}%` }}
-                          className="w-full max-w-[36px] bg-blue-600 group-hover:bg-blue-700 rounded-t-lg transition-all"
-                        ></div>
-                        {/* Label Tanggal */}
-                        <span className="text-[10px] text-slate-500 font-medium mt-2 truncate w-full text-center">
-                          {d.tanggal?.slice(-5) || d.tanggal}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Progress Bar Penjualan per Kategori */}
-              <div className="lg:col-span-5 bg-white p-5 rounded-2xl border border-slate-200 shadow-xs">
-                <div className="border-b border-slate-100 pb-3 mb-4">
-                  <h3 className="font-bold text-slate-900 text-sm">Penjualan per Kategori</h3>
-                  <p className="text-xs text-slate-500">Persentase tiket teralokasi</p>
-                </div>
-
-                <div className="space-y-4">
-                  {tickets.map((t) => {
-                    const totalTier = Number(t.total_kuota) || (Number(t.sisa_kuota) + 30);
-                    const soldTier = Math.max(0, totalTier - Number(t.sisa_kuota));
-                    const percent = Math.min(100, Math.round((soldTier / totalTier) * 100));
-                    return (
-                      <div key={t.id} className="space-y-1.5">
-                        <div className="flex justify-between text-xs">
-                          <span className="font-semibold text-slate-800">{t.tier}</span>
-                          <span className="text-slate-500">
-                            {soldTier} / {totalTier} ({percent}%)
-                          </span>
-                        </div>
-                        <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
-                          <div
-                            style={{ width: `${percent}%` }}
-                            className={`h-full rounded-full transition-all ${
-                              percent >= 100
-                                ? 'bg-red-500'
-                                : percent >= 75
-                                ? 'bg-amber-500'
-                                : 'bg-blue-600'
-                            }`}
-                          ></div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-
-            {/* Tabel Riwayat Transaksi Terbaru */}
-            <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs">
-              <div className="p-4 border-b border-slate-100 flex items-center justify-between">
-                <div>
-                  <h3 className="font-bold text-slate-900 text-sm">Transaksi Penjualan Terbaru</h3>
-                  <p className="text-xs text-slate-500">Daftar transaksi terbayar dari kasir & online</p>
-                </div>
-              </div>
-
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-sm">
-                  <thead className="bg-slate-50 text-slate-600 text-xs uppercase tracking-wider border-b border-slate-200">
-                    <tr>
-                      <th className="px-4 py-3 font-semibold">No. Invoice / Waktu</th>
-                      <th className="px-4 py-3 font-semibold">Pembeli</th>
-                      <th className="px-4 py-3 font-semibold">Metode</th>
-                      <th className="px-4 py-3 font-semibold">Status</th>
-                      <th className="px-4 py-3 font-semibold text-right">Total Bersih</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {filteredTransactions.map((trx) => (
-                      <tr key={trx.no_invoice} className="hover:bg-slate-50/70 transition-colors">
-                        <td className="px-4 py-3.5">
-                          <div className="font-mono font-bold text-slate-900 text-xs">
-                            {trx.no_invoice}
-                          </div>
-                          <div className="text-[11px] text-slate-500">
-                            {trx.waktu_transaksi}
-                          </div>
-                        </td>
-                        <td className="px-4 py-3.5 font-medium text-slate-800">
-                          {trx.nama_pemesan || 'Pelanggan Kasir'}
-                        </td>
-                        <td className="px-4 py-3.5">
-                          <span
-                            className={`inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold ${
-                              trx.metode_pembayaran === 'CASH'
-                                ? 'bg-slate-100 text-slate-700'
-                                : 'bg-blue-50 text-blue-700'
-                            }`}
-                          >
-                            {trx.metode_pembayaran}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3.5">
-                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-700">
-                            {trx.status_transaksi || 'PAID'}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3.5 text-right font-bold text-slate-900">
-                          {formatRupiah(trx.total_bayar)}
-                        </td>
+                <div className="overflow-x-auto -mx-2 px-2 py-1">
+                  <table className="w-full text-left text-sm">
+                    <thead>
+                      <tr className="text-xs text-[#52525c] border-b border-[#f4f4f5]">
+                        <th className="py-2 pr-3 font-medium">Nama Produk</th>
+                        <th className="py-2 pr-3 font-medium">Harga</th>
+                        <th className="py-2 pr-3 font-medium">Stok</th>
+                        <th className="py-2 pr-3 font-medium">Terjual</th>
+                        <th className="py-2 pr-3 font-medium">Sisa</th>
+                        <th className="py-2 pr-3 font-medium">Status</th>
+                        <th className="py-2 font-medium text-right">Aksi</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody className="divide-y divide-[#f4f4f5]">
+                      {filteredAddons.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="py-8 text-center text-xs text-[#71717b]">
+                            {addons.length === 0
+                              ? 'Belum ada produk add-on untuk acara ini.'
+                              : 'Tidak ada produk yang cocok dengan pencarian.'}
+                          </td>
+                        </tr>
+                      ) : filteredAddons.map((a) => {
+                        const stok = Number(a.stok);
+                        const isAvailable = stok > 0;
+                        const isRowEditing = editingAddonId === a.id;
+
+                        if (isRowEditing) {
+                          const draftStok = Math.max(0, Number(editAddonDraft.stok) || 0);
+                          const handleInlineAddonKeyDown = (e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleSaveInlineAddonEdit(a.id);
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              handleCancelInlineAddonEdit();
+                            }
+                          };
+
+                          return (
+                            <tr key={a.id} className="bg-[#faf5ff]/70">
+                              <td className="py-2.5 pl-1.5 pr-2.5">
+                                <input
+                                  type="text"
+                                  aria-label="Edit nama produk add-on"
+                                  value={editAddonDraft.nama_item}
+                                  onChange={(e) =>
+                                    setEditAddonDraft((prev) => ({
+                                      ...prev,
+                                      nama_item: e.target.value,
+                                    }))
+                                  }
+                                  onKeyDown={handleInlineAddonKeyDown}
+                                  className="w-full min-w-[140px] px-2.5 py-1.5 rounded-[6px] border border-[#d4d4d8] bg-white text-sm text-[#18181b] focus:border-[#a1a1aa]"
+                                />
+                              </td>
+                              <td className="py-2.5 pr-2.5">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  aria-label="Edit harga produk add-on"
+                                  value={editAddonDraft.harga}
+                                  onChange={(e) =>
+                                    setEditAddonDraft((prev) => ({
+                                      ...prev,
+                                      harga: e.target.value,
+                                    }))
+                                  }
+                                  onKeyDown={handleInlineAddonKeyDown}
+                                  className="w-24 px-2.5 py-1.5 rounded-[6px] border border-[#d4d4d8] bg-white text-sm text-[#18181b] focus:border-[#a1a1aa]"
+                                />
+                              </td>
+                              <td className="py-2.5 pr-2.5">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  aria-label="Edit stok produk add-on"
+                                  value={editAddonDraft.stok}
+                                  onChange={(e) =>
+                                    setEditAddonDraft((prev) => ({
+                                      ...prev,
+                                      stok: e.target.value,
+                                    }))
+                                  }
+                                  onKeyDown={handleInlineAddonKeyDown}
+                                  className="w-20 px-2.5 py-1.5 rounded-[6px] border border-[#d4d4d8] bg-white text-sm text-[#18181b] focus:border-[#a1a1aa]"
+                                />
+                              </td>
+                              <td className="py-2.5 pr-3 text-[#52525c]">0</td>
+                              <td className="py-2.5 pr-3 text-[#52525c]">{draftStok}</td>
+                              <td className="py-2.5 pr-3">
+                                <span
+                                  className={`inline-flex px-2 py-0.5 rounded-[4px] text-xs font-medium ${
+                                    draftStok > 0
+                                      ? 'bg-[#dcfce7] text-[#15803d]'
+                                      : 'bg-[#e4e4e7] text-[#3f3f47]'
+                                  }`}
+                                >
+                                  {draftStok > 0 ? 'Available' : 'Habis'}
+                                </span>
+                              </td>
+                              <td className="py-2.5 pr-1.5 text-right">
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={isSavingAddonRow}
+                                    onClick={() => handleSaveInlineAddonEdit(a.id)}
+                                    aria-label={`Simpan ${a.nama_item}`}
+                                    className="px-2.5 py-1 rounded-[6px] bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] text-xs font-medium text-[#09090b] disabled:opacity-50 cursor-pointer"
+                                  >
+                                    {isSavingAddonRow ? '...' : 'Simpan'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={handleCancelInlineAddonEdit}
+                                    aria-label={`Batal ubah ${a.nama_item}`}
+                                    className="px-2 py-1 rounded-[6px] bg-white hover:bg-zinc-50 border border-[#d4d4d8] text-xs font-medium text-[#52525c] cursor-pointer"
+                                  >
+                                    Batal
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        }
+
+                        return (
+                          <tr key={a.id} className="hover:bg-zinc-50">
+                            <td className="py-3 pr-3 font-medium text-[#09090b]">
+                              {a.nama_item}
+                            </td>
+                            <td className="py-3 pr-3 font-medium text-[#18181b]">
+                              Rp {formatAngka(a.harga)}
+                            </td>
+                            <td className="py-3 pr-3 text-[#52525c]">{stok}</td>
+                            <td className="py-3 pr-3 text-[#52525c]">0</td>
+                            <td className="py-3 pr-3 text-[#52525c]">{stok}</td>
+                            <td className="py-3 pr-3">
+                              <span
+                                className={`inline-flex px-2 py-0.5 rounded-[4px] text-xs font-medium ${
+                                  isAvailable
+                                    ? 'bg-[#dcfce7] text-[#15803d]'
+                                    : 'bg-[#e4e4e7] text-[#3f3f47]'
+                                }`}
+                              >
+                                {isAvailable ? 'Available' : 'Habis'}
+                              </span>
+                            </td>
+                            <td className="py-3 text-right">
+                              <div className="inline-flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => handleStartInlineAddonEdit(a)}
+                                  aria-label={`Edit ${a.nama_item}`}
+                                  className="p-1 rounded hover:bg-purple-50 cursor-pointer"
+                                >
+                                  <img
+                                    src="/figma/f5f0e.svg"
+                                    alt=""
+                                    aria-hidden="true"
+                                    className="size-4"
+                                  />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteAddon(a)}
+                                  aria-label={`Hapus ${a.nama_item}`}
+                                  className="p-1 rounded hover:bg-red-50 cursor-pointer"
+                                >
+                                  <img
+                                    src="/figma/0267e.svg"
+                                    alt=""
+                                    aria-hidden="true"
+                                    className="size-4"
+                                  />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              {/* Right Form: Tambah Produk Add-on (Khusus Tambah Produk Baru ke Acara Terpilih) */}
+              <form
+                onSubmit={handleCreateAddon}
+                className="lg:col-span-4 bg-white border border-[#e4e4e7] rounded-[8px] p-4 shadow-[0_2px_1.25px_rgba(0,0,0,0.06)] space-y-4"
+              >
+                <div>
+                  <div className="flex items-center gap-2">
+                    <img
+                      src="/figma/60326.svg"
+                      alt=""
+                      aria-hidden="true"
+                      className="size-5"
+                    />
+                    <h2 className="text-lg font-semibold text-[#09090b]">
+                      Tambah Produk Add-on
+                    </h2>
+                  </div>
+                  <p className="text-xs text-[#71717b] mt-0.5">
+                    Daftarkan makanan, minuman, atau merch untuk{' '}
+                    <span className="font-medium text-[#18181b]">{selectedEventName}</span>
+                  </p>
+                </div>
+
+                <div className="space-y-3 text-sm">
+                  <div>
+                    <label htmlFor="addon-name" className="block text-xs text-[#52525c] mb-1">
+                      Nama Produk
+                    </label>
+                    <input
+                      id="addon-name"
+                      type="text"
+                      value={newAddon.nama_item}
+                      onChange={(e) =>
+                        setNewAddon((prev) => ({ ...prev, nama_item: e.target.value }))
+                      }
+                      placeholder="Contoh: Popcorn Caramel"
+                      className="w-full px-3.5 py-2.5 bg-white border border-[#d4d4d8] rounded-[8px] text-sm text-[#18181b] placeholder:text-[#71717b] focus:border-[#9810fa] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="addon-price" className="block text-xs text-[#52525c] mb-1">
+                      Harga (Rp)
+                    </label>
+                    <input
+                      id="addon-price"
+                      type="number"
+                      min="0"
+                      value={newAddon.harga}
+                      onChange={(e) =>
+                        setNewAddon((prev) => ({ ...prev, harga: e.target.value }))
+                      }
+                      placeholder="Contoh: 15000"
+                      className="w-full px-3.5 py-2.5 bg-white border border-[#d4d4d8] rounded-[8px] text-sm text-[#18181b] placeholder:text-[#71717b] focus:border-[#9810fa] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="addon-stock" className="block text-xs text-[#52525c] mb-1">
+                      Stok Awal
+                    </label>
+                    <input
+                      id="addon-stock"
+                      type="number"
+                      min="0"
+                      value={newAddon.stok}
+                      onChange={(e) =>
+                        setNewAddon((prev) => ({ ...prev, stok: e.target.value }))
+                      }
+                      placeholder="Contoh: 50"
+                      className="w-full px-3.5 py-2.5 bg-white border border-[#d4d4d8] rounded-[8px] text-sm text-[#18181b] placeholder:text-[#71717b] focus:border-[#9810fa] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isSubmittingAddon}
+                  className="w-full min-h-[46px] px-4 py-3 bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] rounded-[8px] text-sm font-medium text-[#09090b] disabled:opacity-50 cursor-pointer"
+                >
+                  {isSubmittingAddon ? 'Menyimpan...' : 'Simpan Produk Baru'}
+                </button>
+              </form>
             </div>
-          </div>
-        )}
-      </main>
+          )}
+
+          {/* ================================================================ */}
+          {/* TAB 3: KODE PROMO (Figma 266:6966) */}
+          {/* ================================================================ */}
+          {activeTab === 'promos' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+              {/* Left Table */}
+              <section className="lg:col-span-8 bg-white border border-[#e4e4e7] rounded-[8px] p-4 shadow-[0_2px_1.25px_rgba(0,0,0,0.06)] space-y-4">
+                <div className="flex items-center gap-2.5">
+                  <img
+                    src="/figma/99871.svg"
+                    alt=""
+                    aria-hidden="true"
+                    className="size-5 shrink-0"
+                  />
+                  <h2 className="text-lg font-semibold text-[#09090b]">
+                    Daftar Voucher Promo
+                  </h2>
+                </div>
+
+                <div className="overflow-x-auto -mx-2 px-2 py-1">
+                  <table className="w-full text-left text-sm">
+                    <thead>
+                      <tr className="text-xs text-[#52525c] border-b border-[#f4f4f5]">
+                        <th className="py-2 pr-3 font-medium">Kode Promo</th>
+                        <th className="py-2 pr-3 font-medium">Potongan</th>
+                        <th className="py-2 pr-3 font-medium whitespace-nowrap">Min. Transaksi</th>
+                        <th className="py-2 pr-3 font-medium">Berakhir</th>
+                        <th className="py-2 pr-3 font-medium">Sisa Kuota</th>
+                        <th className="py-2 pr-3 font-medium">Status</th>
+                        <th className="py-2 font-medium text-right">Aksi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#f4f4f5]">
+                      {promos.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="py-8 text-center text-xs text-[#71717b]">
+                            Belum ada voucher promo untuk acara ini.
+                          </td>
+                        </tr>
+                      ) : promos.map((p) => {
+                        const todayIso = todayDate
+                          ? `${todayDate.year}-${String(todayDate.month + 1).padStart(2, '0')}-${String(todayDate.day).padStart(2, '0')}`
+                          : '';
+                        const expiryIso = p.tanggal_kadaluarsa
+                          ? String(p.tanggal_kadaluarsa).slice(0, 10)
+                          : '';
+                        const isExpired =
+                          Number(p.kuota_promo) <= 0 ||
+                          (todayIso && expiryIso && expiryIso < todayIso);
+                        const isRowEditing = editingPromoCode === p.kode_promo;
+
+                        if (isRowEditing) {
+                          const draftExpiry = toIsoDateString(editPromoDraft.tanggal_kadaluarsa, '');
+                          const draftIsExpired =
+                            Number(editPromoDraft.kuota_promo) <= 0 ||
+                            (todayIso && draftExpiry && draftExpiry < todayIso);
+                          const handleInlinePromoKeyDown = (e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleSaveInlinePromoEdit(p.kode_promo);
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              handleCancelInlinePromoEdit();
+                            }
+                          };
+
+                          return (
+                            <tr key={p.kode_promo} className="bg-[#faf5ff]/70">
+                              <td className="py-2.5 pl-1.5 pr-2.5">
+                                <input
+                                  type="text"
+                                  aria-label="Edit kode promo"
+                                  value={editPromoDraft.kode_promo}
+                                  onChange={(e) =>
+                                    setEditPromoDraft((prev) => ({
+                                      ...prev,
+                                      kode_promo: e.target.value.toUpperCase(),
+                                    }))
+                                  }
+                                  onKeyDown={handleInlinePromoKeyDown}
+                                  className="w-full min-w-[110px] px-2.5 py-1.5 rounded-[6px] border border-[#d4d4d8] bg-white text-sm uppercase font-semibold text-[#18181b] focus:border-[#a1a1aa]"
+                                />
+                              </td>
+                              <td className="py-2.5 pr-2.5">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  aria-label="Edit nominal potongan promo"
+                                  value={editPromoDraft.nominal_potongan}
+                                  onChange={(e) =>
+                                    setEditPromoDraft((prev) => ({
+                                      ...prev,
+                                      nominal_potongan: e.target.value,
+                                    }))
+                                  }
+                                  onKeyDown={handleInlinePromoKeyDown}
+                                  className="w-24 px-2.5 py-1.5 rounded-[6px] border border-[#d4d4d8] bg-white text-sm text-[#18181b] focus:border-[#a1a1aa]"
+                                />
+                              </td>
+                              <td className="py-2.5 pr-2.5">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  aria-label="Edit minimal transaksi promo"
+                                  placeholder="0"
+                                  value={editPromoDraft.min_transaksi}
+                                  onChange={(e) =>
+                                    setEditPromoDraft((prev) => ({
+                                      ...prev,
+                                      min_transaksi: e.target.value,
+                                    }))
+                                  }
+                                  onKeyDown={handleInlinePromoKeyDown}
+                                  className="w-24 px-2.5 py-1.5 rounded-[6px] border border-[#d4d4d8] bg-white text-sm text-[#18181b] focus:border-[#a1a1aa]"
+                                />
+                              </td>
+                              <td className="py-2.5 pr-2.5">
+                                <CalendarDateInput
+                                  compact
+                                  ariaLabel="Edit tanggal berakhir promo"
+                                  buttonAriaLabel="Buka kalender edit promo"
+                                  value={editPromoDraft.tanggal_kadaluarsa}
+                                  onChange={(val) =>
+                                    setEditPromoDraft((prev) => ({
+                                      ...prev,
+                                      tanggal_kadaluarsa: val,
+                                    }))
+                                  }
+                                  onKeyDown={handleInlinePromoKeyDown}
+                                />
+                              </td>
+                              <td className="py-2.5 pr-2.5">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  aria-label="Edit kuota promo"
+                                  value={editPromoDraft.kuota_promo}
+                                  onChange={(e) =>
+                                    setEditPromoDraft((prev) => ({
+                                      ...prev,
+                                      kuota_promo: e.target.value,
+                                    }))
+                                  }
+                                  onKeyDown={handleInlinePromoKeyDown}
+                                  className="w-20 px-2.5 py-1.5 rounded-[6px] border border-[#d4d4d8] bg-white text-sm text-[#18181b] focus:border-[#a1a1aa]"
+                                />
+                              </td>
+                              <td className="py-2.5 pr-3">
+                                <span
+                                  className={`inline-flex px-2 py-0.5 rounded-[4px] text-xs font-medium ${
+                                    draftIsExpired
+                                      ? 'bg-[#ffe2e2] text-[#b91c1c]'
+                                      : 'bg-[#dcfce7] text-[#15803d]'
+                                  }`}
+                                >
+                                  {draftIsExpired ? 'Expired' : 'Available'}
+                                </span>
+                              </td>
+                              <td className="py-2.5 pr-1.5 text-right">
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={isSavingPromoRow}
+                                    onClick={() => handleSaveInlinePromoEdit(p.kode_promo)}
+                                    aria-label={`Simpan ${p.kode_promo}`}
+                                    className="px-2.5 py-1 rounded-[6px] bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] text-xs font-medium text-[#09090b] disabled:opacity-50 cursor-pointer"
+                                  >
+                                    {isSavingPromoRow ? '...' : 'Simpan'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={handleCancelInlinePromoEdit}
+                                    aria-label={`Batal ubah ${p.kode_promo}`}
+                                    className="px-2 py-1 rounded-[6px] bg-white hover:bg-zinc-50 border border-[#d4d4d8] text-xs font-medium text-[#52525c] cursor-pointer"
+                                  >
+                                    Batal
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        }
+
+                        return (
+                          <tr key={p.kode_promo} className="hover:bg-zinc-50">
+                            <td className="py-3 pr-3 font-semibold text-[#09090b]">
+                              {p.kode_promo}
+                            </td>
+                            <td className="py-3 pr-3 font-medium text-[#18181b] whitespace-nowrap">
+                              Rp {formatAngka(p.nominal_potongan)}
+                            </td>
+                            <td className="py-3 pr-3 text-[#52525c] whitespace-nowrap">
+                              {Number(p.min_transaksi) > 0
+                                ? `Rp ${formatAngka(p.min_transaksi)}`
+                                : '-'}
+                            </td>
+                            <td className="py-3 pr-3 text-[#52525c]">
+                              {formatTanggal(p.tanggal_kadaluarsa)}
+                            </td>
+                            <td className="py-3 pr-3 text-[#52525c]">
+                              {p.kuota_promo}
+                            </td>
+                            <td className="py-3 pr-3">
+                              <span
+                                className={`inline-flex px-2 py-0.5 rounded-[4px] text-xs font-medium ${
+                                  isExpired
+                                    ? 'bg-[#ffe2e2] text-[#b91c1c]'
+                                    : 'bg-[#dcfce7] text-[#15803d]'
+                                }`}
+                              >
+                                {isExpired ? 'Expired' : 'Available'}
+                              </span>
+                            </td>
+                            <td className="py-3 text-right">
+                              <div className="inline-flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => handleStartInlinePromoEdit(p)}
+                                  aria-label={`Edit ${p.kode_promo}`}
+                                  className="p-1 rounded hover:bg-purple-50 cursor-pointer"
+                                >
+                                  <img
+                                    src="/figma/f5f0e.svg"
+                                    alt=""
+                                    aria-hidden="true"
+                                    className="size-4"
+                                  />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeletePromo(p)}
+                                  aria-label={`Hapus ${p.kode_promo}`}
+                                  className="p-1 rounded hover:bg-red-50 cursor-pointer"
+                                >
+                                  <img
+                                    src="/figma/0267e.svg"
+                                    alt=""
+                                    aria-hidden="true"
+                                    className="size-4"
+                                  />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              {/* Right Form: Tambah Voucher Promo (Khusus Tambah Voucher Baru ke Acara Terpilih) */}
+              <form
+                onSubmit={handleCreatePromo}
+                className="lg:col-span-4 bg-white border border-[#e4e4e7] rounded-[8px] p-4 shadow-[0_2px_1.25px_rgba(0,0,0,0.06)] space-y-4"
+              >
+                <div>
+                  <div className="flex items-center gap-2">
+                    <img
+                      src="/figma/60326.svg"
+                      alt=""
+                      aria-hidden="true"
+                      className="size-5"
+                    />
+                    <h2 className="text-lg font-semibold text-[#09090b]">
+                      Tambah Voucher Promo
+                    </h2>
+                  </div>
+                  <p className="text-xs text-[#71717b] mt-0.5">
+                    Buat kode diskon untuk{' '}
+                    <span className="font-medium text-[#18181b]">{selectedEventName}</span>
+                  </p>
+                </div>
+
+                <div className="space-y-3 text-sm">
+                  <div>
+                    <label htmlFor="promo-code" className="block text-xs text-[#52525c] mb-1">
+                      Kode Promo
+                    </label>
+                    <input
+                      id="promo-code"
+                      type="text"
+                      value={newPromo.kode_promo}
+                      onChange={(e) =>
+                        setNewPromo((prev) => ({
+                          ...prev,
+                          kode_promo: e.target.value.toUpperCase(),
+                        }))
+                      }
+                      placeholder="Contoh: KETAWA10"
+                      className="w-full px-3.5 py-2.5 bg-white border border-[#d4d4d8] rounded-[8px] text-sm uppercase text-[#18181b] placeholder:text-[#71717b] focus:border-[#9810fa] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="promo-discount" className="block text-xs text-[#52525c] mb-1">
+                      Nominal Potongan (Rp)
+                    </label>
+                    <input
+                      id="promo-discount"
+                      type="number"
+                      min="0"
+                      value={newPromo.nominal_potongan}
+                      onChange={(e) =>
+                        setNewPromo((prev) => ({
+                          ...prev,
+                          nominal_potongan: e.target.value,
+                        }))
+                      }
+                      placeholder="Contoh: 15000"
+                      className="w-full px-3.5 py-2.5 bg-white border border-[#d4d4d8] rounded-[8px] text-sm text-[#18181b] placeholder:text-[#71717b] focus:border-[#9810fa] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="promo-min-trx" className="block text-xs text-[#52525c] mb-1">
+                      Minimal Transaksi (Rp) <span className="text-[#71717b]">(opsional)</span>
+                    </label>
+                    <input
+                      id="promo-min-trx"
+                      type="number"
+                      min="0"
+                      value={newPromo.min_transaksi}
+                      onChange={(e) =>
+                        setNewPromo((prev) => ({
+                          ...prev,
+                          min_transaksi: e.target.value,
+                        }))
+                      }
+                      placeholder="0 (tanpa minimal)"
+                      className="w-full px-3.5 py-2.5 bg-white border border-[#d4d4d8] rounded-[8px] text-sm text-[#18181b] placeholder:text-[#71717b] focus:border-[#9810fa] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="promo-quota" className="block text-xs text-[#52525c] mb-1">
+                      Kuota Pemakaian
+                    </label>
+                    <input
+                      id="promo-quota"
+                      type="number"
+                      min="1"
+                      value={newPromo.kuota_promo}
+                      onChange={(e) =>
+                        setNewPromo((prev) => ({
+                          ...prev,
+                          kuota_promo: e.target.value,
+                        }))
+                      }
+                      placeholder="Contoh: 50"
+                      className="w-full px-3.5 py-2.5 bg-white border border-[#d4d4d8] rounded-[8px] text-sm text-[#18181b] placeholder:text-[#71717b] focus:border-[#9810fa] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="promo-expiry" className="block text-xs text-[#52525c] mb-1">
+                      Tanggal Berakhir
+                    </label>
+                    <CalendarDateInput
+                      id="promo-expiry"
+                      buttonAriaLabel="Buka kalender promo"
+                      value={newPromo.tanggal_kadaluarsa}
+                      onChange={(val) =>
+                        setNewPromo((prev) => ({
+                          ...prev,
+                          tanggal_kadaluarsa: val,
+                        }))
+                      }
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isSubmittingPromo}
+                  className="w-full min-h-[46px] px-4 py-3 bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] rounded-[8px] text-sm font-medium text-[#09090b] disabled:opacity-50 cursor-pointer"
+                >
+                  {isSubmittingPromo ? 'Menyimpan...' : 'Simpan Kode Promo'}
+                </button>
+              </form>
+            </div>
+          )}
+
+          {/* ================================================================ */}
+          {/* TAB 4: LAPORAN PENJUALAN (Figma 266:7282) */}
+          {/* ================================================================ */}
+          {activeTab === 'reports' && (
+            <div className="space-y-5">
+              {/* Filter Rentang Tanggal Laporan (DPPL ADM-04 / UC #12) */}
+              <div className="bg-white border border-[#e4e4e7] rounded-[8px] px-4 py-3 shadow-[0_1px_2px_rgba(0,0,0,0.04)] flex flex-wrap items-end gap-3">
+                <div className="flex flex-col gap-1">
+                  <label
+                    htmlFor="report-start-date"
+                    className="text-xs font-medium text-[#52525c]"
+                  >
+                    Dari Tanggal
+                  </label>
+                  <input
+                    id="report-start-date"
+                    type="date"
+                    value={reportStartDate}
+                    onChange={(e) =>
+                      handleReportDateRangeChange(e.target.value, reportEndDate)
+                    }
+                    className="min-h-[38px] px-3 py-1.5 rounded-[8px] border border-[#d4d4d8] bg-white text-xs text-[#18181b] focus:border-[#9810fa] focus:outline-none"
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label
+                    htmlFor="report-end-date"
+                    className="text-xs font-medium text-[#52525c]"
+                  >
+                    Sampai Tanggal
+                  </label>
+                  <input
+                    id="report-end-date"
+                    type="date"
+                    value={reportEndDate}
+                    min={reportStartDate || undefined}
+                    onChange={(e) =>
+                      handleReportDateRangeChange(reportStartDate, e.target.value)
+                    }
+                    className="min-h-[38px] px-3 py-1.5 rounded-[8px] border border-[#d4d4d8] bg-white text-xs text-[#18181b] focus:border-[#9810fa] focus:outline-none"
+                  />
+                </div>
+                {(reportStartDate || reportEndDate) && (
+                  <button
+                    type="button"
+                    onClick={() => handleReportDateRangeChange('', '')}
+                    className="min-h-[38px] px-3 py-1.5 rounded-[8px] bg-[#f4f4f5] hover:bg-[#e4e4e7] border border-[#d4d4d8] text-xs font-medium text-[#18181b] cursor-pointer"
+                  >
+                    Reset Tanggal
+                  </button>
+                )}
+              </div>
+
+              {/* 4 Metric Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                {[
+                  {
+                    title: 'Penjualan Bersih',
+                    value: `Rp ${formatAngka(reportSummary.totalRevenue)}`,
+                    sub: 'Akumulasi transaksi',
+                    icon: '/figma/f2484.svg',
+                  },
+                  {
+                    title: 'Transaksi Dibayar',
+                    value: reportSummary.totalTransactions,
+                    sub: 'Faktur sukses selesai',
+                    icon: '/figma/f2484.svg',
+                  },
+                  {
+                    title: 'Tiket Terjual',
+                    value: reportSummary.totalTicketsSold,
+                    sub: 'Total kursi terkonfirmasi',
+                    icon: '/figma/f28e1.svg',
+                  },
+                  {
+                    title: 'Penjualan Add-On',
+                    value: `Rp ${formatAngka(reportSummary.addonRevenue)}`,
+                    sub: 'Akumulasi transaksi add-on',
+                    icon: '/figma/e609e.svg',
+                  },
+                ].map((m) => (
+                  <div
+                    key={m.title}
+                    className="bg-white border border-[#e4e4e7] rounded-[8px] p-4 shadow-[0_2px_1.25px_rgba(0,0,0,0.06)] space-y-2"
+                  >
+                    <div className="flex items-center gap-2">
+                      <img
+                        src={m.icon}
+                        alt=""
+                        aria-hidden="true"
+                        className="size-5 shrink-0"
+                      />
+                      <span className="text-sm font-semibold text-[#09090b]">
+                        {m.title}
+                      </span>
+                    </div>
+                    <p className="text-2xl font-bold text-[#09090b] tabular-nums">
+                      {m.value}
+                    </p>
+                    <p className="text-xs text-[#71717b]">{m.sub}</p>
+                  </div>
+                ))}
+              </div>
+
+              {/* Middle Split: Daily Sales Chart + Category Breakdown */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+                {/* Bar Chart */}
+                <section className="lg:col-span-8 bg-white border border-[#e4e4e7] rounded-[8px] p-4 shadow-[0_2px_1.25px_rgba(0,0,0,0.06)] flex flex-col justify-between gap-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <img
+                        src="/figma/44eef.svg"
+                        alt=""
+                        aria-hidden="true"
+                        className="size-5 shrink-0"
+                      />
+                      <h2 className="text-lg font-semibold text-[#09090b]">
+                        Grafik Penjualan Harian
+                      </h2>
+                    </div>
+
+                    <select
+                      aria-label="Rentang grafik"
+                      value={chartRange}
+                      onChange={(e) => setChartRange(e.target.value)}
+                      className="border border-[#e4e4e7] rounded-[8px] px-2.5 py-1 text-xs font-medium text-[#09090b] bg-white cursor-pointer"
+                    >
+                      <option value="Weekly">Weekly</option>
+                      <option value="Monthly">Monthly</option>
+                    </select>
+                  </div>
+
+                  {/* Bar Visualization */}
+                  <div className="flex items-end gap-3 sm:gap-5 h-48 pt-4 px-2 border-b border-[#f4f4f5]">
+                    {reportSummary.dailyRevenue.length === 0 ? (
+                      <div className="w-full h-full flex items-center justify-center text-xs text-[#71717b]">
+                        Belum ada data penjualan harian.
+                      </div>
+                    ) : (
+                      reportSummary.dailyRevenue.map((bar, idx) => {
+                        const heightPct = Math.max(
+                          12,
+                          Math.round(((Number(bar.omzet) || 0) / maxDailyRevenue) * 100)
+                        );
+                        return (
+                          <div
+                            key={`${bar.label}-${idx}`}
+                            className="flex-1 flex flex-col items-center gap-2 h-full justify-end"
+                          >
+                            <div
+                              title={`Rp ${formatAngka(bar.omzet)}`}
+                              className="w-full max-w-[44px] bg-[#c27aff] hover:bg-[#ad46ff] rounded-t-[6px] transition-all"
+                              style={{ height: `${heightPct}%` }}
+                            />
+                            <span className="text-xs text-[#52525c]">{bar.label}</span>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  {/* Export Buttons */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleExportCsv}
+                        className="px-3 py-1.5 bg-white hover:bg-zinc-50 border border-[#e4e4e7] rounded-[8px] inline-flex items-center gap-1.5 text-xs font-medium text-[#09090b] cursor-pointer"
+                      >
+                        <span>CSV</span>
+                        <img
+                          src="/figma/c19d2.svg"
+                          alt=""
+                          aria-hidden="true"
+                          className="size-3.5"
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => window.print()}
+                        className="px-3 py-1.5 bg-white hover:bg-zinc-50 border border-[#e4e4e7] rounded-[8px] inline-flex items-center gap-1.5 text-xs font-medium text-[#09090b] cursor-pointer"
+                      >
+                        <span>PDF</span>
+                        <img
+                          src="/figma/c19d2.svg"
+                          alt=""
+                          aria-hidden="true"
+                          className="size-3.5"
+                        />
+                      </button>
+                    </div>
+                  </div>
+                </section>
+
+                {/* Category Sales Progress */}
+                <section className="lg:col-span-4 bg-white border border-[#e4e4e7] rounded-[8px] p-4 shadow-[0_2px_1.25px_rgba(0,0,0,0.06)] space-y-4">
+                  <div className="flex items-center gap-2">
+                    <img
+                      src="/figma/9c215.svg"
+                      alt=""
+                      aria-hidden="true"
+                      className="size-5 shrink-0"
+                    />
+                    <h2 className="text-lg font-semibold text-[#09090b]">
+                      Penjualan per Kategori
+                    </h2>
+                  </div>
+
+                  <div className="space-y-4">
+                    {reportCategoryBreakdown.length === 0 ? (
+                      <p className="text-xs text-[#71717b]">
+                        Belum ada kategori tiket untuk ditampilkan.
+                      </p>
+                    ) : (
+                      reportCategoryBreakdown.map((item) => (
+                        <div key={item.key} className="space-y-1.5">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-medium text-[#18181b]">
+                              {item.tier}
+                            </span>
+                            <span className="text-[#52525c]">
+                              {item.sold}/{item.total} ({item.pct}%)
+                            </span>
+                          </div>
+                          <div className="w-full h-2 bg-[#e4e4e7] rounded-full overflow-hidden">
+                            <div
+                              className={`h-full rounded-full ${
+                                item.pct >= 80 ? 'bg-[#16a34a]' : 'bg-[#facc15]'
+                              }`}
+                              style={{ width: item.pct > 0 ? `${Math.max(4, item.pct)}%` : '0%' }}
+                            />
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </section>
+              </div>
+
+              {/* Recent Transactions Table */}
+              <section className="bg-white border border-[#e4e4e7] rounded-[8px] p-4 shadow-[0_2px_1.25px_rgba(0,0,0,0.06)] space-y-3">
+                <div className="flex items-center gap-2">
+                  <img
+                    src="/figma/99871.svg"
+                    alt=""
+                    aria-hidden="true"
+                    className="size-5 shrink-0"
+                  />
+                  <h2 className="text-lg font-semibold text-[#09090b]">
+                    Transaksi Penjualan Terbaru
+                  </h2>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-sm">
+                    <thead>
+                      <tr className="text-xs text-[#52525c] border-b border-[#f4f4f5]">
+                        <th className="py-2 pr-4 font-medium">No. Invoice / Waktu</th>
+                        <th className="py-2 pr-4 font-medium">Pembeli</th>
+                        <th className="py-2 pr-4 font-medium">Metode</th>
+                        <th className="py-2 pr-4 font-medium">Total Bersih</th>
+                        <th className="py-2 font-medium">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#f4f4f5]">
+                      {recentTransactions.length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="py-8 text-center text-xs text-[#71717b]">
+                            Belum ada transaksi penjualan untuk acara ini.
+                          </td>
+                        </tr>
+                      ) : (
+                        recentTransactions.map((trx) => (
+                          <tr key={trx.no_invoice} className="hover:bg-zinc-50">
+                            <td className="py-3 pr-4">
+                              <p className="font-semibold text-[#09090b]">
+                                {trx.no_invoice}
+                              </p>
+                              <p className="text-xs text-[#71717b]">
+                                {trx.waktu_transaksi}
+                              </p>
+                            </td>
+                            <td className="py-3 pr-4 text-[#52525c]">
+                              {trx.nama_pemesan || '-'}
+                            </td>
+                            <td className="py-3 pr-4 text-[#52525c]">
+                              {trx.metode_pembayaran}
+                            </td>
+                            <td className="py-3 pr-4 font-semibold text-[#09090b]">
+                              Rp {formatAngka(trx.total_bayar)}
+                            </td>
+                            <td className="py-3">
+                              <span className="inline-flex px-2.5 py-0.5 rounded-[4px] bg-[#dcfce7] text-[#15803d] text-xs font-medium">
+                                {trx.status_transaksi || 'PAID'}
+                              </span>
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+          )}
+        </main>
+      </div>
     </div>
   );
 }

@@ -16,6 +16,7 @@ USE db_tiket_pos;
 -- Matikan sementara pengecekan Foreign Key agar bisa di-reset tanpa error
 SET FOREIGN_KEY_CHECKS = 0;
 
+DROP TABLE IF EXISTS GATE_SCAN_LOG;
 DROP TABLE IF EXISTS TIKET_ITEM;
 DROP TABLE IF EXISTS TRANSAKSI_DETAIL;
 DROP TABLE IF EXISTS TRANSAKSI;
@@ -33,7 +34,8 @@ SET FOREIGN_KEY_CHECKS = 1;
 -- 1. Tabel PENGGUNA (Menyimpan kredensial Admin, Kasir PoS, dan Petugas Gate)
 CREATE TABLE PENGGUNA (
     id INT AUTO_INCREMENT PRIMARY KEY,
-    username VARCHAR(50) NOT NULL UNIQUE,
+    username VARCHAR(100) NOT NULL UNIQUE COMMENT 'ID staf atau email customer',
+    nama_lengkap VARCHAR(100) NULL,
     password_hash VARCHAR(255) NOT NULL,
     role VARCHAR(20) NOT NULL COMMENT 'admin, kasir, gate'
 ) ENGINE=InnoDB;
@@ -42,6 +44,7 @@ CREATE TABLE PENGGUNA (
 CREATE TABLE PROMO (
     kode_promo VARCHAR(30) PRIMARY KEY,
     nominal_potongan INT NOT NULL CHECK (nominal_potongan >= 0),
+    min_transaksi INT NOT NULL DEFAULT 0 CHECK (min_transaksi >= 0),
     kuota_promo INT NOT NULL CHECK (kuota_promo >= 0),
     tanggal_kadaluarsa DATE NOT NULL
 ) ENGINE=InnoDB;
@@ -75,6 +78,13 @@ CREATE TABLE TRANSAKSI (
     status_transaksi VARCHAR(20) NOT NULL COMMENT 'PENDING, PAID, EXPIRED',
     total_bayar INT NOT NULL CHECK (total_bayar >= 0),
     nominal_kembalian INT NOT NULL DEFAULT 0 CHECK (nominal_kembalian >= 0),
+    midtrans_transaction_id VARCHAR(100) NULL COMMENT 'ID transaksi dari Midtrans Core API',
+    midtrans_order_id VARCHAR(60) NULL COMMENT 'Order ID aktif di Midtrans (berubah saat ganti metode)',
+    payment_qr_string TEXT NULL COMMENT 'Payload EMVCo QRIS dinamis dari Midtrans',
+    payment_qr_url VARCHAR(500) NULL COMMENT 'URL gambar QRIS Midtrans (generate-qr-code)',
+    payment_va_number VARCHAR(64) NULL COMMENT 'Nomor Virtual Account Midtrans',
+    payment_va_bank VARCHAR(20) NULL COMMENT 'Bank Virtual Account (bca, bni, bri)',
+    payment_expires_at DATETIME NULL COMMENT 'Waktu kedaluwarsa tagihan QRIS Midtrans',
     CONSTRAINT fk_transaksi_pengguna
         FOREIGN KEY (id_pengguna) REFERENCES PENGGUNA(id)
         ON UPDATE CASCADE ON DELETE SET NULL,
@@ -114,6 +124,20 @@ CREATE TABLE TIKET_ITEM (
         ON UPDATE CASCADE ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
+-- 8. Tabel GATE_SCAN_LOG (Riwayat pemindaian gate per acara)
+CREATE TABLE GATE_SCAN_LOG (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    event_id INT NOT NULL,
+    kode_input VARCHAR(255) NOT NULL,
+    kode_tiket VARCHAR(40) NULL,
+    kategori VARCHAR(50) NULL,
+    hasil VARCHAR(20) NOT NULL COMMENT 'VALID, USED, NOT_FOUND, WRONG_EVENT',
+    id_petugas INT NULL,
+    sumber VARCHAR(10) NULL COMMENT 'manual, kamera1, kamera2',
+    waktu_scan DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_gate_event_waktu (event_id, waktu_scan)
+) ENGINE=InnoDB;
+
 
 -- ============================================================================
 -- BAGIAN 2: DML (INSERT INTO) - 5 DATA DUMMY UNTUK SETIAP TABEL (TUGAS 5)
@@ -126,6 +150,9 @@ INSERT INTO PENGGUNA (id, username, password_hash, role) VALUES
 (3, 'kasir_pos02', 'kasir123', 'kasir'),
 (4, 'petugas_gate1', 'gate123', 'gate'),
 (5, 'supervisor_acara', 'super123', 'admin');
+
+INSERT INTO PENGGUNA (username, password_hash, role, nama_lengkap) VALUES
+('user_demo@tiket.local', 'user123', 'customer', 'Akun Demo');
 
 -- 2. Insert 5 Data PROMO (Sesuai mockup UI DPPL: KETAWA10, ROAST20, OPENING10, dll.)
 INSERT INTO PROMO (kode_promo, nominal_potongan, kuota_promo, tanggal_kadaluarsa) VALUES
