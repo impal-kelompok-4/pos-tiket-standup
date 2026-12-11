@@ -10,6 +10,9 @@
 
 import { NextResponse } from 'next/server';
 import { ValidationController } from '@/controllers/ValidationController';
+import { SESSION_COOKIE_NAME, verifySessionToken } from '@/lib/auth';
+
+const STATUS_BY_RESULT = { VALID: 200, USED: 409, NOT_FOUND: 404, WRONG_EVENT: 422 };
 
 export async function POST(request) {
   try {
@@ -28,6 +31,29 @@ export async function POST(request) {
     }
 
     const controller = new ValidationController();
+
+    // Jalur per acara: wajib dari UI Gate Scanner
+    if (body.eventId !== undefined && body.eventId !== null && body.eventId !== '') {
+      const eventId = Number(body.eventId);
+      if (!Number.isInteger(eventId) || eventId <= 0) {
+        return NextResponse.json(
+          { success: false, message: 'Acara yang dipilih tidak valid.' },
+          { status: 400 }
+        );
+      }
+      const session = await verifySessionToken(
+        request.cookies?.get?.(SESSION_COOKIE_NAME)?.value
+      );
+      const scoped = await controller.validateForEvent(String(qrPayload).trim(), eventId, {
+        idPetugas: session?.id ?? null,
+        source: body.source ?? null,
+      });
+      return NextResponse.json(
+        { success: scoped.isValid, message: scoped.message, data: scoped },
+        { status: STATUS_BY_RESULT[scoped.status] || 500 }
+      );
+    }
+
     const result = await controller.validateQR(String(qrPayload).trim());
 
     if (result.isValid) {

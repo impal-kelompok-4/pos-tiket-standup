@@ -169,7 +169,8 @@ export class TransaksiDetail {
         WHERE no_invoice = ?
         ORDER BY id_detail ASC
       `;
-      const [rows] = await pool.execute(query, [noInvoice]);
+      const execResult = await pool.execute(query, [noInvoice]);
+      const rows = Array.isArray(execResult) ? execResult[0] : [];
       if (!rows || !Array.isArray(rows)) {
         return [];
       }

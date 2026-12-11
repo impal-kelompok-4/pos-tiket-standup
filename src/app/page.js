@@ -1,269 +1,678 @@
 /**
  * ============================================================================
- * MODUL          : Beranda Portal Sistem Pemesanan Tiket (page.js)
- * REFERENSI      : DPPL-01 Bab 2.3 & SKPL (Overview Aplikasi Stand-Up Comedy)
- * PENGEMBANG     : Keishin Naufa Alfaridzhi (103112400061) - UI/UX & Frontend Next.js
- * DESKRIPSI      : Halaman beranda utama sistem tiket dan PoS Stand-Up Comedy
- *                  dengan identitas visual resmi Tiket., hero banner acara,
- *                  dan navigasi portal kasir.
+ * MODUL          : Beranda Landing Page (src/app/page.js)
+ * REFERENSI      : Figma Web - Landing Page (169:1174) & Logged in (255:3464)
+ * DESKRIPSI      : Halaman beranda utama Tiket. dengan floating pill navbar,
+ *                  hero carousel acara, dan banner Featured Show "Ceritane Ruwet."
+ *                  serta dukungan status login pengguna (Akun Nyong / role).
  * ============================================================================
  */
 
+'use client';
+
+import { useState, useEffect, useMemo } from 'react';
 import Link from 'next/link';
+import HeroPullCardStack from '@/components/HeroPullCardStack';
+import FeaturedBannerSlider from '@/components/FeaturedBannerSlider';
+
+const DEFAULT_FEATURED_EVENT = {
+  id: 1,
+  namaAcara: 'Ceritane Ruwet. - Purwokerto Tour',
+  tanggalAcara: '05/04/2027',
+  jamMulai: '19.00',
+  lokasi: 'Purwokerto',
+  bannerName: 'ceritane_ruwet-banner1376x458.png',
+  bannerUrl: '/figma/8bad8.png',
+  isEventActive: true,
+  minPrice: 75000,
+  totalRemainingQuota: 155,
+  tierCount: 3,
+};
+
+const MONTH_NAMES_ID = [
+  'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+  'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember',
+];
+
+function formatAngka(number) {
+  return new Intl.NumberFormat('id-ID', {
+    maximumFractionDigits: 0,
+  }).format(Number(number) || 0);
+}
+
+function formatTanggalAcara(str) {
+  if (!str) return '-';
+  const trimmed = String(str).trim();
+  const dmy = trimmed.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (dmy) {
+    const day = Number(dmy[1]);
+    const mIdx = Number(dmy[2]) - 1;
+    if (mIdx >= 0 && mIdx < 12) {
+      return `${day} ${MONTH_NAMES_ID[mIdx]} ${dmy[3]}`;
+    }
+  }
+  const ymd = trimmed.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (ymd) {
+    const day = Number(ymd[3]);
+    const mIdx = Number(ymd[2]) - 1;
+    if (mIdx >= 0 && mIdx < 12) {
+      return `${day} ${MONTH_NAMES_ID[mIdx]} ${ymd[1]}`;
+    }
+  }
+  return trimmed;
+}
 
 export default function Home() {
+  const [activeNav, setActiveNav] = useState('home');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [user, setUser] = useState(null);
+  const [activeEvents, setActiveEvents] = useState([DEFAULT_FEATURED_EVENT]);
+  const [loadingEvents, setLoadingEvents] = useState(false);
+  const [eventsError, setEventsError] = useState('');
+  const [eventSearch, setEventSearch] = useState('');
+
+  useEffect(() => {
+    let ignore = false;
+
+    async function syncServerSession() {
+      try {
+        const saved = localStorage.getItem('tiket_user_session');
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (!ignore && parsed && parsed.name) {
+            setUser(parsed);
+          }
+        }
+      } catch {
+        // Ignore storage errors
+      }
+      if (typeof fetch !== 'function') return;
+      try {
+        const res = await fetch('/api/auth/me');
+        if (!res.ok) return;
+        const json = await res.json();
+        if (ignore) return;
+        if (json.authenticated && json.data) {
+          const sessionUser = {
+            id: json.data.id ?? null,
+            name: json.data.nama || json.data.username,
+            nama: json.data.nama || null,
+            username: json.data.username,
+            role: json.data.role,
+          };
+          setUser(sessionUser);
+          try {
+            localStorage.setItem('tiket_user_session', JSON.stringify(sessionUser));
+          } catch {
+            // Ignore storage errors
+          }
+        } else {
+          try {
+            const saved = localStorage.getItem('tiket_user_session');
+            if (saved) {
+              const parsed = JSON.parse(saved);
+              const savedRole = String(parsed?.role || '').toLowerCase();
+              if (['admin', 'kasir', 'gate'].includes(savedRole)) {
+                localStorage.removeItem('tiket_user_session');
+                setUser(null);
+              }
+            }
+          } catch {
+            // Ignore storage errors
+          }
+        }
+      } catch {
+        // Ignore network errors during initial check
+      }
+    }
+
+    syncServerSession();
+
+    async function loadActiveEvents() {
+      if (typeof fetch !== 'function') return;
+      setLoadingEvents(true);
+      try {
+        const res = await fetch('/api/event?activeOnly=true');
+        if (!res.ok) {
+          throw new Error('Gagal memuat daftar acara aktif.');
+        }
+        const json = await res.json();
+        if (!ignore && json.success && Array.isArray(json.events)) {
+          setActiveEvents(json.events);
+          setEventsError('');
+        }
+      } catch {
+        if (!ignore) {
+          setEventsError('Tidak dapat memuat jadwal terbaru. Menampilkan acara unggulan.');
+        }
+      } finally {
+        if (!ignore) {
+          setLoadingEvents(false);
+        }
+      }
+    }
+
+    loadActiveEvents();
+    return () => {
+      ignore = true;
+    };
+  }, []);
+
+  const featuredEvent = activeEvents[0] || DEFAULT_FEATURED_EVENT;
+  const primaryOrderHref =
+    activeEvents.length > 1 ? '#kalender' : `/order?eventId=${featuredEvent.id}`;
+
+  const filteredEvents = useMemo(() => {
+    const q = eventSearch.trim().toLowerCase();
+    if (!q) return activeEvents;
+    return activeEvents.filter(
+      (ev) =>
+        String(ev.namaAcara || '').toLowerCase().includes(q) ||
+        String(ev.lokasi || '').toLowerCase().includes(q) ||
+        String(ev.tanggalAcara || '').toLowerCase().includes(q)
+    );
+  }, [activeEvents, eventSearch]);
+
+  const handleLogout = async () => {
+    try {
+      if (typeof fetch === 'function') {
+        await fetch('/api/auth/logout', { method: 'POST' });
+      }
+    } catch {
+      // Ignore network errors
+    }
+    try {
+      localStorage.removeItem('tiket_user_session');
+    } catch {
+      // Ignore
+    }
+    setUser(null);
+    setProfileMenuOpen(false);
+    setMobileMenuOpen(false);
+  };
+
+  const normalizedRole = String(user?.role || '').trim().toLowerCase();
+  const canAccessPos = normalizedRole === 'admin' || normalizedRole === 'kasir';
+  const canAccessGate = normalizedRole === 'admin' || normalizedRole === 'gate';
+  const canAccessAdmin = normalizedRole === 'admin';
+
+  const scrollToSection = (sectionId, navKey) => {
+    setActiveNav(navKey);
+    setMobileMenuOpen(false);
+    const el = document.getElementById(sectionId);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth' });
+    }
+  };
+
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col justify-between p-4 sm:p-8 lg:p-12 font-sans">
-      {/* Header Bar */}
-      <header className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 max-w-6xl w-full mx-auto pb-6 border-b border-slate-200">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-sm">
-            <svg
-              className="w-5 h-5"
-              fill="none"
-              viewBox="0 0 24 24"
-              stroke="currentColor"
-              strokeWidth="2.2"
-              aria-hidden="true"
+    <div className="min-h-screen bg-[#faf5ff] text-[#09090b] flex flex-col">
+      {/* Floating Pill Navbar (Figma 207:1341 / 255:3466) */}
+      <header className="sticky top-0 z-40 w-full px-4 sm:px-8 lg:px-12 py-3.5">
+        <div className="max-w-[1344px] mx-auto bg-white rounded-full p-2 shadow-[0px_1px_2px_-1px_rgba(9,9,11,0.1),0px_1px_3px_0px_rgba(9,9,11,0.1)] flex items-center justify-between gap-4">
+          {/* Logo */}
+          <Link
+            href="/"
+            className="px-4 sm:px-6 py-2 text-2xl font-bold text-black tracking-tight shrink-0"
+          >
+            Tiket.
+          </Link>
+
+          {/* Center Nav Links (Desktop) */}
+          <nav
+            aria-label="Navigasi utama"
+            className="hidden md:flex items-center gap-3 px-1.5 py-1 rounded-full"
+          >
+            <button
+              type="button"
+              onClick={() => scrollToSection('hero', 'home')}
+              className={`px-4 py-2.5 rounded-full text-base transition-colors cursor-pointer ${
+                activeNav === 'home'
+                  ? 'font-bold text-[#030712]'
+                  : 'font-medium text-[#5f5f5f] hover:text-[#030712]'
+              }`}
             >
-              <rect x="3" y="6" width="18" height="12" rx="2" stroke="currentColor" strokeWidth="2" fill="none" />
-              <circle cx="3" cy="12" r="2" fill="#2563EB" stroke="currentColor" strokeWidth="1.5" />
-              <circle cx="21" cy="12" r="2" fill="#2563EB" stroke="currentColor" strokeWidth="1.5" />
-              <line x1="12" y1="8" x2="12" y2="16" stroke="currentColor" strokeWidth="1.5" strokeDasharray="2 2" />
-            </svg>
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="text-xl font-bold tracking-tight text-slate-900">
-                Tiket<span className="text-blue-600">.</span>
-              </span>
-              <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
-                PoS &amp; E-Ticketing
-              </span>
-            </div>
-            <p className="text-xs text-slate-500">
-              Stand-Up Comedy Night &bull; Tubes ImPal Kelompok 4
-            </p>
-          </div>
-        </div>
+              Home
+            </button>
+            <button
+              type="button"
+              onClick={() => scrollToSection('featured', 'featured')}
+              className={`px-4 py-2.5 rounded-full text-base transition-colors cursor-pointer ${
+                activeNav === 'featured'
+                  ? 'font-bold text-[#030712]'
+                  : 'font-medium text-[#5f5f5f] hover:text-[#030712]'
+              }`}
+            >
+              {user ? 'Acara' : 'Featured'}
+            </button>
+            <button
+              type="button"
+              onClick={() => scrollToSection('kalender', 'kalender')}
+              className={`px-4 py-2.5 rounded-full text-base transition-colors cursor-pointer ${
+                activeNav === 'kalender'
+                  ? 'font-bold text-[#030712]'
+                  : 'font-medium text-[#5f5f5f] hover:text-[#030712]'
+              }`}
+            >
+              Kalender Stand Up
+            </button>
+          </nav>
 
-        <Link
-          href="/login"
-          className="w-full sm:w-auto text-center px-4 py-2.5 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white text-sm font-semibold rounded-xl shadow-sm transition-all focus:outline-none focus:ring-2 focus:ring-blue-600 focus:ring-offset-2"
-        >
-          Masuk ke PoS Kasir
-        </Link>
-      </header>
+          {/* Right CTA / Profile */}
+          <div className="hidden md:flex items-center pr-1.5 relative">
+            {user ? (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setProfileMenuOpen((v) => !v)}
+                  className="flex items-center gap-2.5 px-3 py-1.5 rounded-full hover:bg-zinc-50 transition-colors cursor-pointer"
+                  aria-expanded={profileMenuOpen}
+                  aria-haspopup="menu"
+                >
+                  <div className="relative size-10 rounded-full overflow-hidden bg-[#d9d9d9] shrink-0">
+                    <img
+                      src="/figma/0b694.png"
+                      alt={`Foto profil ${user.name}`}
+                      className="size-full object-cover"
+                    />
+                  </div>
+                  <span className="font-medium text-base text-black whitespace-nowrap">
+                    {user.name}
+                  </span>
+                </button>
 
-      {/* Main Content Area */}
-      <main className="max-w-6xl w-full mx-auto my-6 sm:my-8 space-y-8">
-        {/* Navy Hero Banner Acara (DESIGN.md Section 2.B) */}
-        <section className="bg-slate-900 rounded-2xl p-6 sm:p-10 text-white border border-slate-800 shadow-sm relative overflow-hidden">
-          <div className="max-w-3xl">
-            <span className="inline-block text-xs font-bold uppercase tracking-wider text-blue-400 mb-3">
-              Stand-Up Comedy Night
-            </span>
-
-            <h1 className="text-3xl sm:text-4xl lg:text-5xl font-extrabold tracking-tight text-white mb-4 leading-tight">
-              Sistem Pemesanan Tiket <br className="hidden sm:inline" />
-              <span className="text-blue-400">Siap Ketawa Bareng?</span>
-            </h1>
-
-            <p className="text-sm sm:text-base text-slate-300 mb-6 leading-relaxed">
-              Platform terintegrasi kasir PoS offline, storefront pemesanan mandiri daring,
-              katalog add-on snack &amp; merchandise, serta validasi e-tiket QR code pintu masuk (Gate).
-            </p>
-
-            {/* Info Waktu & Tempat Acara */}
-            <div className="flex flex-wrap items-center gap-4 sm:gap-6 text-xs sm:text-sm text-slate-300 mb-8">
-              <div className="flex items-center gap-2">
-                <svg className="w-4 h-4 text-blue-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
-                </svg>
-                <span>24 Okt 2026 &bull; 16.00 WIB</span>
+                {profileMenuOpen && (
+                  <div
+                    role="menu"
+                    className="absolute right-0 mt-2 w-52 bg-white border border-[#e4e4e7] rounded-2xl shadow-lg py-2 z-50"
+                  >
+                    <div className="px-4 py-2 border-b border-[#e4e4e7]">
+                      <p className="text-xs font-semibold text-[#09090b] truncate">
+                        {user.name}
+                      </p>
+                      <p className="text-[11px] text-[#52525c] uppercase">
+                        Role: {user.role || 'User'}
+                      </p>
+                    </div>
+                    <Link
+                      href="/order"
+                      role="menuitem"
+                      onClick={() => setProfileMenuOpen(false)}
+                      className="block px-4 py-2.5 text-sm text-[#09090b] hover:bg-[#faf5ff]"
+                    >
+                      Pesan Tiket
+                    </Link>
+                    {canAccessPos && (
+                      <Link
+                        href="/pos"
+                        role="menuitem"
+                        onClick={() => setProfileMenuOpen(false)}
+                        className="block px-4 py-2.5 text-sm text-[#09090b] hover:bg-[#faf5ff]"
+                      >
+                        Kasir PoS
+                      </Link>
+                    )}
+                    {canAccessGate && (
+                      <Link
+                        href="/gate"
+                        role="menuitem"
+                        onClick={() => setProfileMenuOpen(false)}
+                        className="block px-4 py-2.5 text-sm text-[#09090b] hover:bg-[#faf5ff]"
+                      >
+                        Gate Scanner
+                      </Link>
+                    )}
+                    {canAccessAdmin && (
+                      <Link
+                        href="/admin"
+                        role="menuitem"
+                        onClick={() => setProfileMenuOpen(false)}
+                        className="block px-4 py-2.5 text-sm text-[#09090b] hover:bg-[#faf5ff]"
+                      >
+                        Admin Dashboard
+                      </Link>
+                    )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={handleLogout}
+                      className="w-full text-left px-4 py-2.5 text-sm text-red-600 hover:bg-red-50 border-t border-[#e4e4e7] mt-1 cursor-pointer"
+                    >
+                      Log out
+                    </button>
+                  </div>
+                )}
               </div>
-              <div className="flex items-center gap-2">
-                <svg className="w-4 h-4 text-blue-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z" />
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z" />
-                </svg>
-                <span>Gedung Serbaguna, Purwokerto</span>
-              </div>
-            </div>
-
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+            ) : (
               <Link
                 href="/login"
-                className="px-6 py-3.5 bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-sm font-bold rounded-xl shadow-sm transition-all text-center focus:outline-none focus:ring-2 focus:ring-blue-400 focus:ring-offset-2 focus:ring-offset-slate-900"
+                className="px-6 py-3 rounded-full font-bold text-base text-[#020618] hover:bg-zinc-100 transition-colors"
               >
-                Buka Sistem Kasir (Login)
+                Login
               </Link>
-              <a
-                href="#katalog-tiket"
-                className="px-6 py-3.5 bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white text-sm font-medium rounded-xl border border-slate-700 transition-all text-center focus:outline-none focus:ring-2 focus:ring-slate-500"
+            )}
+          </div>
+
+          {/* Mobile Menu Toggle */}
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen((v) => !v)}
+            className="md:hidden px-4 py-2.5 min-h-[44px] rounded-full text-sm font-semibold text-[#030712] border border-[#e4e4e7] hover:bg-zinc-50 cursor-pointer"
+            aria-expanded={mobileMenuOpen}
+            aria-label="Buka menu navigasi"
+          >
+            {mobileMenuOpen ? 'Tutup' : 'Menu'}
+          </button>
+        </div>
+
+        {/* Mobile Drawer */}
+        {mobileMenuOpen && (
+          <div className="md:hidden mt-2 bg-white rounded-2xl border border-[#e4e4e7] shadow-lg p-4 space-y-2 max-w-[1344px] mx-auto">
+            <button
+              type="button"
+              onClick={() => scrollToSection('hero', 'home')}
+              className="w-full text-left px-4 py-3 min-h-[44px] rounded-xl font-bold text-[#030712] hover:bg-[#faf5ff]"
+            >
+              Home
+            </button>
+            <button
+              type="button"
+              onClick={() => scrollToSection('featured', 'featured')}
+              className="w-full text-left px-4 py-3 min-h-[44px] rounded-xl font-medium text-[#52525c] hover:bg-[#faf5ff]"
+            >
+              {user ? 'Acara' : 'Featured'}
+            </button>
+            <button
+              type="button"
+              onClick={() => scrollToSection('kalender', 'kalender')}
+              className="w-full text-left px-4 py-3 min-h-[44px] rounded-xl font-medium text-[#52525c] hover:bg-[#faf5ff]"
+            >
+              Kalender Stand Up
+            </button>
+            <div className="pt-2 border-t border-[#e4e4e7] flex flex-col gap-2">
+              {user ? (
+                <>
+                  <div className="flex items-center gap-3 px-4 py-2">
+                    <img
+                      src="/figma/0b694.png"
+                      alt={`Foto profil ${user.name}`}
+                      className="size-9 rounded-full object-cover"
+                    />
+                    <div>
+                      <p className="text-sm font-semibold text-[#09090b]">{user.name}</p>
+                      <p className="text-xs text-[#52525c]">{user.role || 'User'}</p>
+                    </div>
+                  </div>
+                  <Link
+                    href="/order"
+                    className="w-full text-center px-4 py-3 min-h-[44px] rounded-xl bg-[#ffdf20] border border-[#fdc700] font-semibold text-[#09090b]"
+                  >
+                    Cari Tiket
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    className="w-full text-center px-4 py-3 min-h-[44px] rounded-xl border border-red-200 text-red-600 font-medium"
+                  >
+                    Log out
+                  </button>
+                </>
+              ) : (
+                <Link
+                  href="/login"
+                  className="w-full text-center px-4 py-3 min-h-[44px] rounded-xl bg-[#ffdf20] border border-[#fdc700] font-semibold text-[#09090b]"
+                >
+                  Login
+                </Link>
+              )}
+            </div>
+          </div>
+        )}
+      </header>
+
+      {/* Main Content */}
+      <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-8 pb-16 space-y-10 sm:space-y-12">
+        {/* Hero Card (Figma 204:1225 / 255:3467) */}
+        <section
+          id="hero"
+          className="bg-white rounded-[24px] px-6 py-10 sm:px-12 lg:px-16 lg:py-20 min-h-[540px] lg:min-h-[724px] flex items-center"
+        >
+          <div className="w-full grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-center">
+            {/* Hero Left Copy */}
+            <div className="lg:col-span-5 space-y-6">
+              <div className="space-y-4">
+                <h1 className="text-3xl sm:text-4xl lg:text-[48px] font-extrabold text-black uppercase leading-[1.15] tracking-tight">
+                  Nge-Stand Up YUK
+                </h1>
+                <p className="text-sm sm:text-base text-[#52525c] leading-relaxed max-w-[488px]">
+                  Platform terintegrasi kasir PoS offline, storefront pemesanan mandiri daring,
+                  katalog add-on snack &amp; merchandise, serta validasi e-tiket QR code pintu
+                  masuk (Gate).
+                </p>
+              </div>
+
+              <div className="pt-4 space-y-4">
+                <p className="text-sm sm:text-base font-medium text-[#52525c]">
+                  {user
+                    ? 'Cari tiket sekarang!'
+                    : 'Lihat Tiket Stand Up atau Log In untuk Pesan'}
+                </p>
+                <div className="flex flex-wrap items-center gap-4">
+                  {user ? (
+                    <Link
+                      href={primaryOrderHref}
+                      onClick={(e) => {
+                        if (activeEvents.length > 1) {
+                          e.preventDefault();
+                          scrollToSection('kalender', 'kalender');
+                        }
+                      }}
+                      className="min-w-[135px] min-h-[48px] px-6 py-3 bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] rounded-[8px] text-base font-medium text-[#09090b] inline-flex items-center justify-center transition-colors"
+                    >
+                      Cari Tiket
+                    </Link>
+                  ) : (
+                    <>
+                      <Link
+                        href={primaryOrderHref}
+                        onClick={(e) => {
+                          if (activeEvents.length > 1) {
+                            e.preventDefault();
+                            scrollToSection('kalender', 'kalender');
+                          }
+                        }}
+                        className="min-h-[48px] px-8 py-3 bg-white hover:bg-zinc-50 border border-[#d4d4d8] rounded-[12px] text-base font-medium text-[#52525c] inline-flex items-center justify-center transition-colors"
+                      >
+                        Cari Tiket
+                      </Link>
+                      <Link
+                        href="/login"
+                        className="min-w-[135px] min-h-[48px] px-6 py-3 bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] rounded-[8px] text-base font-medium text-[#09090b] inline-flex items-center justify-center transition-colors"
+                      >
+                        Login
+                      </Link>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Hero Right Stacked Featured Cards (Tarik ke bawah) */}
+            <div className="lg:col-span-7 flex items-center justify-center">
+              <HeroPullCardStack events={activeEvents} />
+            </div>
+          </div>
+        </section>
+
+        {/* Featured Section (Banner Slider Horizontal Manual & Otomatis ke Kiri) */}
+        <section id="featured" className="space-y-8 pt-4">
+          <h2 className="text-2xl sm:text-[32px] font-bold text-black text-center">
+            Featured
+          </h2>
+
+          <FeaturedBannerSlider
+            events={activeEvents}
+            formatTanggal={formatTanggalAcara}
+          />
+        </section>
+
+        {/* Kalender Stand Up / Katalog Seluruh Acara Aktif (Opsi A) */}
+        <section
+          id="kalender"
+          aria-labelledby="kalender-heading"
+          className="bg-white border border-[#e4e4e7] rounded-[24px] p-6 sm:p-8 lg:p-10 space-y-6"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+            <div className="space-y-1">
+              <h2
+                id="kalender-heading"
+                className="text-2xl sm:text-[28px] font-bold text-[#09090b]"
               >
-                Lihat Katalog Tiket
-              </a>
-            </div>
-          </div>
-        </section>
-
-        {/* Katalog Tier Tiket (Referensi 09-mobile-pilih-tiket.png) */}
-        <section id="katalog-tiket" className="space-y-4">
-          <div className="flex justify-between items-end">
-            <div>
-              <h2 className="text-xl font-bold tracking-tight text-slate-900">
-                Pilih Tiket
+                Kalender Stand Up
               </h2>
-              <p className="text-xs text-slate-500">
-                Kategori tiket resmi panggung Stand-Up Comedy Night
-              </p>
-            </div>
-            <span className="text-xs text-slate-500 font-medium">
-              Maks. 4 tiket / kategori
-            </span>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {/* Batch 1 */}
-            <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm flex flex-col justify-between">
-              <div>
-                <div className="flex justify-between items-start mb-2">
-                  <span className="font-bold text-slate-900 text-base">Batch 1</span>
-                  <span className="text-xs font-semibold px-2.5 py-0.5 rounded-md bg-emerald-100 text-emerald-800 border border-emerald-200">
-                    Tersedia
-                  </span>
-                </div>
-                <div className="text-2xl font-bold text-slate-900 mb-1">
-                  Rp75.000
-                </div>
-                <p className="text-xs text-slate-500">
-                  120 tiket tersedia
-                </p>
-              </div>
-              <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-600">
-                <span>Akses reguler panggung</span>
-                <Link
-                  href="/login"
-                  className="font-semibold text-blue-600 hover:text-blue-700 focus:outline-none focus:underline"
-                >
-                  Pesan di Kasir &rarr;
-                </Link>
-              </div>
-            </div>
-
-            {/* Batch 2 */}
-            <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm flex flex-col justify-between">
-              <div>
-                <div className="flex justify-between items-start mb-2">
-                  <span className="font-bold text-slate-900 text-base">Batch 2</span>
-                  <span className="text-xs font-semibold px-2.5 py-0.5 rounded-md bg-emerald-100 text-emerald-800 border border-emerald-200">
-                    Tersedia
-                  </span>
-                </div>
-                <div className="text-2xl font-bold text-slate-900 mb-1">
-                  Rp100.000
-                </div>
-                <p className="text-xs text-slate-500">
-                  80 tiket tersedia
-                </p>
-              </div>
-              <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-600">
-                <span>Akses reguler panggung</span>
-                <Link
-                  href="/login"
-                  className="font-semibold text-blue-600 hover:text-blue-700 focus:outline-none focus:underline"
-                >
-                  Pesan di Kasir &rarr;
-                </Link>
-              </div>
-            </div>
-
-            {/* VIP */}
-            <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm flex flex-col justify-between opacity-80">
-              <div>
-                <div className="flex justify-between items-start mb-2">
-                  <span className="font-bold text-slate-500 text-base">VIP</span>
-                  <span className="text-xs font-semibold px-2.5 py-0.5 rounded-md bg-slate-100 text-slate-600 border border-slate-200">
-                    Habis
-                  </span>
-                </div>
-                <div className="text-2xl font-bold text-slate-400 mb-1">
-                  Rp150.000
-                </div>
-                <p className="text-xs text-slate-400">
-                  Kuota habis &bull; Tidak tersedia
-                </p>
-              </div>
-              <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-400">
-                <span>Kursi baris depan + merchandise</span>
-                <span className="font-medium text-slate-400">Sold out</span>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* Feature Highlights Grid */}
-        <section className="space-y-4">
-          <div>
-            <h2 className="text-xl font-bold tracking-tight text-slate-900">
-              Modul Sistem Terintegrasi
-            </h2>
-            <p className="text-xs text-slate-500">
-              Komponen aplikasi sesuai spesifikasi dokumen DPPL &amp; SKPL Kelompok 4
-            </p>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div className="p-6 rounded-2xl bg-white border border-slate-200 shadow-sm">
-              <div className="w-10 h-10 rounded-xl bg-blue-50 border border-blue-200 text-blue-600 flex items-center justify-center mb-4">
-                <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M9 7h6m0 10v-3m-3 3h.01M9 17h.01M9 14h.01M12 14h.01M15 11h.01M12 11h.01M9 11h.01M7 21h10a2 2 0 002-2V5a2 2 0 00-2-2H7a2 2 0 00-2 2v14a2 2 0 002 2z" />
-                </svg>
-              </div>
-              <h3 className="font-bold text-slate-900 text-base mb-1.5">PoS Kasir Cepat</h3>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Pencatatan transaksi kasir, kalkulasi otomatis subtotal, diskon voucher promo, dan kalkulasi uang kembalian tunai.
+              <p className="text-sm text-[#52525c]">
+                Pilih jadwal pertunjukan stand-up comedy yang tersedia untuk memesan tiket.
               </p>
             </div>
 
-            <div className="p-6 rounded-2xl bg-white border border-slate-200 shadow-sm">
-              <div className="w-10 h-10 rounded-xl bg-blue-50 border border-blue-200 text-blue-600 flex items-center justify-center mb-4">
-                <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v1m6 11h2m-6 0h-2v4m0-11v3m0 0h.01M12 12h4.01M16 20h4M4 12h4m12 0h.01M5 8h2a1 1 0 001-1V5a1 1 0 00-1-1H5a1 1 0 00-1 1v2a1 1 0 001 1zm12 0h2a1 1 0 001-1V5a1 1 0 00-1-1h-2a1 1 0 00-1 1v2a1 1 0 001 1zM5 20h2a1 1 0 001-1v-2a1 1 0 00-1-1H5a1 1 0 00-1 1v2a1 1 0 001 1z" />
-                </svg>
+            {activeEvents.length > 1 && (
+              <div className="w-full sm:w-72">
+                <label htmlFor="cari-acara-beranda" className="sr-only">
+                  Cari nama acara atau lokasi
+                </label>
+                <input
+                  id="cari-acara-beranda"
+                  type="text"
+                  value={eventSearch}
+                  onChange={(e) => setEventSearch(e.target.value)}
+                  placeholder="Cari acara atau lokasi..."
+                  className="w-full min-h-[44px] px-4 py-2.5 rounded-[10px] bg-[#f4f4f5] border border-[#d4d4d8] text-sm text-[#09090b] placeholder:text-[#52525c] focus:border-[#9810fa] focus:bg-white focus:outline-none"
+                />
               </div>
-              <h3 className="font-bold text-slate-900 text-base mb-1.5">E-Tiket QR &amp; Gate</h3>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Penerbitan barcode QR unik per tiket fisik maupun daring untuk verifikasi status kehadiran pengunjung di gate.
-              </p>
-            </div>
-
-            <div className="p-6 rounded-2xl bg-white border border-slate-200 shadow-sm">
-              <div className="w-10 h-10 rounded-xl bg-blue-50 border border-blue-200 text-blue-600 flex items-center justify-center mb-4">
-                <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4" />
-                </svg>
-              </div>
-              <h3 className="font-bold text-slate-900 text-base mb-1.5">Arsitektur MVC / BCE</h3>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Struktur kode modular berbasis OOP (Boundary/View Next.js, Controller, dan Entity terenkapsulasi dengan MySQL).
-              </p>
-            </div>
+            )}
           </div>
+
+          {eventsError && (
+            <div
+              role="status"
+              className="px-4 py-3 rounded-[10px] bg-[#faf5ff] border border-[#d8b4fe] text-xs text-[#6b21a8]"
+            >
+              {eventsError}
+            </div>
+          )}
+
+          {loadingEvents ? (
+            <div className="py-12 text-center text-sm text-[#52525c]">
+              <div className="inline-block size-5 border-2 border-[#9810fa] border-t-transparent rounded-full animate-spin mb-2" />
+              <p>Memuat jadwal acara stand-up...</p>
+            </div>
+          ) : activeEvents.length === 0 ? (
+            <div className="py-12 px-4 text-center rounded-[16px] bg-[#fafafa] border border-[#e4e4e7] space-y-1">
+              <p className="text-base font-semibold text-[#09090b]">
+                Belum ada acara aktif saat ini
+              </p>
+              <p className="text-sm text-[#52525c]">
+                Nantikan pengumuman jadwal pertunjukan stand-up berikutnya.
+              </p>
+            </div>
+          ) : filteredEvents.length === 0 ? (
+            <div className="py-10 px-4 text-center rounded-[16px] bg-[#fafafa] border border-[#e4e4e7] space-y-2">
+              <p className="text-sm font-medium text-[#18181b]">
+                Tidak ada acara yang cocok dengan &ldquo;{eventSearch}&rdquo;.
+              </p>
+              <button
+                type="button"
+                onClick={() => setEventSearch('')}
+                className="min-h-[44px] px-4 py-2 rounded-[8px] border border-[#d4d4d8] bg-white text-sm font-medium text-[#09090b] hover:bg-zinc-50 cursor-pointer"
+              >
+                Tampilkan semua acara
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+              {filteredEvents.map((ev) => {
+                const hasAvailableQuota = Number(ev.totalRemainingQuota) > 0;
+                const hasPriceConfigured = ev.minPrice !== null && Number(ev.minPrice) > 0;
+                const statusBadge = hasAvailableQuota
+                  ? { label: 'Tersedia', cls: 'bg-[#dcfce7] text-[#15803d]' }
+                  : !hasPriceConfigured
+                  ? { label: 'Segera Hadir', cls: 'bg-[#f3e8ff] text-[#7e22ce]' }
+                  : { label: 'Sold Out', cls: 'bg-[#e4e4e7] text-[#3f3f47]' };
+
+                return (
+                  <article
+                    key={ev.id}
+                    className="rounded-[16px] border border-[#e4e4e7] bg-[#fafafa] hover:border-[#c27aff] transition-colors p-5 flex flex-col justify-between gap-5"
+                  >
+                    <div className="space-y-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="text-xs font-semibold text-[#7e22ce]">
+                          {formatTanggalAcara(ev.tanggalAcara)}
+                        </span>
+                        <span
+                          className={`px-2.5 py-0.5 rounded-[6px] text-xs font-medium shrink-0 ${statusBadge.cls}`}
+                        >
+                          {statusBadge.label}
+                        </span>
+                      </div>
+
+                      <h3 className="text-lg font-bold text-[#09090b] leading-snug">
+                        {ev.namaAcara}
+                      </h3>
+
+                      <dl className="space-y-1.5 text-sm text-[#52525c]">
+                        <div className="flex items-center gap-2">
+                          <img
+                            src="/figma/4563a.svg"
+                            alt=""
+                            aria-hidden="true"
+                            className="size-4 shrink-0"
+                          />
+                          <dd>
+                            {ev.jamMulai ? `Pukul ${ev.jamMulai} WIB` : 'Jadwal menyusul'}
+                          </dd>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <svg
+                            className="size-4 text-[#52525c] shrink-0"
+                            viewBox="0 0 24 24"
+                            fill="currentColor"
+                            aria-hidden="true"
+                          >
+                            <path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5z" />
+                          </svg>
+                          <dd>{ev.lokasi}</dd>
+                        </div>
+                      </dl>
+                    </div>
+
+                    <div className="pt-4 border-t border-[#e4e4e7] flex items-center justify-between gap-3">
+                      <div>
+                        <p className="text-xs text-[#52525c]">
+                          {hasPriceConfigured ? 'Mulai dari' : 'Status tiket'}
+                        </p>
+                        <p className="text-base font-bold text-[#09090b] tabular-nums">
+                          {hasPriceConfigured
+                            ? `Rp ${formatAngka(ev.minPrice)}`
+                            : 'Belum dibuka'}
+                        </p>
+                      </div>
+
+                      <Link
+                        href={`/order?eventId=${ev.id}`}
+                        className="min-h-[44px] px-4 py-2.5 bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] rounded-[8px] text-sm font-semibold text-[#09090b] inline-flex items-center justify-center transition-colors shrink-0"
+                      >
+                        Pilih Tiket
+                      </Link>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
         </section>
       </main>
-
-      {/* Footer */}
-      <footer className="max-w-6xl w-full mx-auto pt-6 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500">
-        <div>
-          &copy; 2026 ImPal Kelompok 4 &bull; S1 Rekayasa Perangkat Lunak Telkom University
-        </div>
-        <div className="flex items-center gap-3">
-          <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600">MySQL db_tiket_pos</span>
-          <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600">Next.js App Router</span>
-        </div>
-      </footer>
     </div>
   );
 }

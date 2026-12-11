@@ -86,4 +86,10 @@ $RECYCLE.BIN/
 # project specific
 /docs
 ROADMAP.md
+public/uploads/
 .agents/teamwork/
+
+# AI agent & internal workspace files
+.agents/
+AGENTS.md
+PROJECT_CONTEXT.md

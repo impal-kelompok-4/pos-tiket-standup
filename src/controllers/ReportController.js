@@ -34,16 +34,25 @@ export class ReportController {
 
   /**
    * Mengambil data agregasi laporan penjualan untuk dashboard administrator:
-   * totalRevenue, totalTicketsSold, totalTransactions, dan dailyRevenue
-   * @returns {Promise<{ totalRevenue: number, totalTicketsSold: number, totalTransactions: number, dailyRevenue: Array }>}
+   * totalRevenue, totalTicketsSold, totalTransactions, addonRevenue (opsional), dan dailyRevenue
+   * @param {number|'all'|null} [eventId=null]
+   * @returns {Promise<{ totalRevenue: number, totalTicketsSold: number, totalTransactions: number, addonRevenue?: number, dailyRevenue: Array }>}
    */
-  async fetchReportData() {
-    const summary = await this.#transactionModel.getReportSummary();
+  async fetchReportData(eventId = null, dateRange = null) {
+    const hasDateRange = Boolean(dateRange && (dateRange.startDate || dateRange.endDate));
+    const summary = hasDateRange
+      ? await this.#transactionModel.getReportSummary(eventId ?? 'all', dateRange)
+      : eventId !== null && eventId !== undefined
+      ? await this.#transactionModel.getReportSummary(eventId)
+      : await this.#transactionModel.getReportSummary();
 
     return {
       totalRevenue: Number(summary?.totalRevenue) || 0,
       totalTicketsSold: Number(summary?.totalTicketsSold) || 0,
       totalTransactions: Number(summary?.totalTransactions) || 0,
+      ...(summary?.addonRevenue !== undefined
+        ? { addonRevenue: Number(summary.addonRevenue) || 0 }
+        : {}),
       dailyRevenue: Array.isArray(summary?.dailyRevenue) ? summary.dailyRevenue : [],
     };
   }

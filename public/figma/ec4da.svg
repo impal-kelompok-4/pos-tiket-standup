@@ -1,0 +1,5 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="tabler-icon-gift-card">
+<path id="Vector" d="M7 16L10 13M10 13L13 16M10 13C9.577 11.17 8.628 9.98 7.5 10C6.711 10 6 10.672 6 11.5C6 12.328 7.211 13 8 13H12C12.789 13 14 12.328 14 11.5C14 10.672 13.289 10 12.5 10C11.372 9.98 10.423 11.17 10 13ZM3 8C3 7.20435 3.31607 6.44129 3.87868 5.87868C4.44129 5.31607 5.20435 5 6 5H18C18.7956 5 19.5587 5.31607 20.1213 5.87868C20.6839 6.44129 21 7.20435 21 8V16C21 16.7956 20.6839 17.5587 20.1213 18.1213C19.5587 18.6839 18.7956 19 18 19H6C5.20435 19 4.44129 18.6839 3.87868 18.1213C3.31607 17.5587 3 16.7956 3 16V8Z" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke="#09090B"/>
+</g>
+</svg>
