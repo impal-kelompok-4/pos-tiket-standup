@@ -145,31 +145,57 @@ export function mapMidtransStatus(transactionStatus, fraudStatus = null) {
  * @param {object} params
  * @returns {boolean}
  */
+export function getMidtransSignatureKey() {
+  return String(
+    process.env.MIDTRANS_SIGNATURE_KEY || process.env.MIDTRANS_SERVER_KEY || ''
+  ).trim();
+}
+
 export function verifySignatureKey({ orderId, statusCode, grossAmount, signatureKey }) {
-  const serverKey = getMidtransServerKey();
-  if (!serverKey || !orderId || !statusCode || grossAmount === undefined || !signatureKey) {
+  const candidateKeys = [
+    String(process.env.MIDTRANS_SIGNATURE_KEY || '').trim(),
+    getMidtransServerKey(),
+  ].filter(Boolean);
+
+  if (
+    candidateKeys.length === 0 ||
+    !orderId ||
+    !statusCode ||
+    grossAmount === undefined ||
+    !signatureKey
+  ) {
     return false;
   }
 
-  const expectedHex = crypto
-    .createHash('sha512')
-    .update(`${String(orderId)}${String(statusCode)}${String(grossAmount)}${serverKey}`)
-    .digest('hex')
-    .toLowerCase();
   const providedHex = String(signatureKey).trim().toLowerCase();
+  const payloadPrefix = `${String(orderId)}${String(statusCode)}${String(grossAmount)}`;
 
-  if (expectedHex.length !== providedHex.length) {
-    return false;
+  for (const key of candidateKeys) {
+    const expectedHex = crypto
+      .createHash('sha512')
+      .update(`${payloadPrefix}${key}`)
+      .digest('hex')
+      .toLowerCase();
+
+    if (expectedHex.length !== providedHex.length) {
+      continue;
+    }
+
+    try {
+      if (
+        crypto.timingSafeEqual(
+          Buffer.from(expectedHex, 'utf8'),
+          Buffer.from(providedHex, 'utf8')
+        )
+      ) {
+        return true;
+      }
+    } catch {
+      // Lanjut cek kandidat key berikutnya
+    }
   }
 
-  try {
-    return crypto.timingSafeEqual(
-      Buffer.from(expectedHex, 'utf8'),
-      Buffer.from(providedHex, 'utf8')
-    );
-  } catch {
-    return false;
-  }
+  return false;
 }
 
 /**
