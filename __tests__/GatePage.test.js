@@ -69,7 +69,7 @@ describe('GatePage Component - Gate Scanner Check-in', () => {
 
     expect(screen.getByPlaceholderText(/STUP-042-01/i)).toBeDisabled();
     expect(screen.getByRole('button', { name: /Nyalakan Kamera/i })).toBeDisabled();
-    expect(screen.getByText(/\[1\] Tiket Sah \(200\)/i)).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^Validasi$/i })).toBeDisabled();
 
     await waitFor(() =>
       expect(screen.getByText(/Pilih acara terlebih dahulu/i)).toBeInTheDocument()
@@ -104,7 +104,10 @@ describe('GatePage Component - Gate Scanner Check-in', () => {
 
     render(<GatePage />);
     await selectEvent('2');
-    fireEvent.click(screen.getByText(/\[1\] Tiket Sah \(200\)/i));
+    fireEvent.change(screen.getByPlaceholderText(/STUP-042-01/i), {
+      target: { value: 'QRHASH-3c4e5f6a-003' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /^Validasi$/i }));
 
     await waitFor(() => {
       expect(global.fetch).toHaveBeenCalledWith('/api/gate/verify', {
@@ -141,7 +144,10 @@ describe('GatePage Component - Gate Scanner Check-in', () => {
 
     render(<GatePage />);
     await selectEvent('1');
-    fireEvent.click(screen.getByText(/\[2\] Sudah Dipakai \(409\)/i));
+    fireEvent.change(screen.getByPlaceholderText(/STUP-042-01/i), {
+      target: { value: 'QRHASH-8f9d2a1b-001' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /^Validasi$/i }));
 
     await waitFor(() => {
       expect(screen.getByRole('heading', { level: 3, name: /Tiket sudah digunakan/i })).toBeInTheDocument();
@@ -164,7 +170,10 @@ describe('GatePage Component - Gate Scanner Check-in', () => {
 
     render(<GatePage />);
     await selectEvent('1');
-    fireEvent.click(screen.getByText(/\[1\] Tiket Sah \(200\)/i));
+    fireEvent.change(screen.getByPlaceholderText(/STUP-042-01/i), {
+      target: { value: 'QRHASH-3c4e5f6a-003' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /^Validasi$/i }));
 
     await waitFor(() => {
       expect(screen.getByRole('heading', { level: 3, name: /Tiket untuk acara lain/i })).toBeInTheDocument();
