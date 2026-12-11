@@ -23,7 +23,14 @@ import {
   PUT as putPromo,
   DELETE as deletePromo,
 } from '@/app/api/promos/route';
-import { GET as getEvent, POST as postEvent, PUT as putEvent } from '@/app/api/event/route';
+import {
+  GET as getEvent,
+  POST as postEvent,
+  PUT as putEvent,
+  DELETE as deleteEvent,
+} from '@/app/api/event/route';
+import { DELETE as deleteEventBanner } from '@/app/api/event/banner/route';
+import { deleteStoredBanner } from '@/lib/bannerStorage';
 import {
   POST as postTicket,
   PUT as putTicket,
@@ -44,6 +51,14 @@ import { SESSION_COOKIE_NAME, createSessionToken } from '@/lib/auth';
 jest.mock('@/config/db', () => ({
   execute: jest.fn(),
 }));
+
+jest.mock('@/lib/bannerStorage', () => {
+  const actual = jest.requireActual('@/lib/bannerStorage');
+  return {
+    ...actual,
+    deleteStoredBanner: jest.fn().mockResolvedValue(true),
+  };
+});
 
 describe('Admin CRUD API Routes (Event, Add-on, Promo)', () => {
   afterEach(() => {
@@ -289,6 +304,7 @@ describe('Admin CRUD API Routes (Event, Add-on, Promo)', () => {
 
       pool.execute
         .mockResolvedValueOnce([{}]) // CREATE TABLE IF NOT EXISTS
+        .mockResolvedValueOnce([[{ banner_name: 'banner.png' }]]) // SELECT previous banner_name
         .mockResolvedValueOnce([{ affectedRows: 1 }]); // UPSERT
 
       const resPut = await putEvent(
@@ -308,6 +324,175 @@ describe('Admin CRUD API Routes (Event, Add-on, Promo)', () => {
       const jsonPut = await resPut.json();
       expect(resPut.status).toBe(200);
       expect(jsonPut.data.isEventActive).toBe(false);
+    });
+
+    it('PUT /api/event otomatis menghapus banner lama dari penyimpanan saat diganti banner baru', async () => {
+      const oldBlobUrl = 'https://abc.public.blob.vercel-storage.com/banners/old-poster.png';
+      const newBlobUrl = 'https://abc.public.blob.vercel-storage.com/banners/new-poster.png';
+
+      pool.execute
+        .mockResolvedValueOnce([{}]) // CREATE TABLE IF NOT EXISTS
+        .mockResolvedValueOnce([[{ banner_name: oldBlobUrl }]]) // SELECT previous banner_name
+        .mockResolvedValueOnce([{ affectedRows: 1 }]) // UPSERT
+        .mockResolvedValueOnce([[{ total: 0 }]]); // COUNT other references
+
+      const res = await putEvent(
+        new Request('http://localhost/api/event', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: 2,
+            namaAcara: 'DPR MERAKYAT',
+            tanggalAcara: '12/12/2026',
+            jamMulai: '19.00',
+            lokasi: 'Cirebon',
+            bannerName: newBlobUrl,
+            isEventActive: true,
+          }),
+        })
+      );
+      const json = await res.json();
+      expect(res.status).toBe(200);
+      expect(json.success).toBe(true);
+      expect(deleteStoredBanner).toHaveBeenCalledWith(oldBlobUrl);
+    });
+
+    it('DELETE /api/event menolak hapus acara terakhir (Opsi A) dan menolak jika pernyataan konfirmasi salah', async () => {
+      // 1. Hanya tersisa 1 acara -> tolak 400
+      pool.execute
+        .mockResolvedValueOnce([{}]) // CREATE TABLE IF NOT EXISTS
+        .mockResolvedValueOnce([
+          [
+            {
+              id: 1,
+              nama_acara: 'Ceritane Ruwet.',
+              tanggal_acara: '05/04/2027',
+              jam_mulai: '19.00',
+              lokasi: 'Purwokerto',
+              banner_name: 'ceritane_ruwet-banner1376x458.png',
+              is_event_active: 1,
+            },
+          ],
+        ]);
+
+      const resLast = await deleteEvent(
+        new Request('http://localhost/api/event', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: 1, confirmText: 'HAPUS Ceritane Ruwet.' }),
+        })
+      );
+      const jsonLast = await resLast.json();
+      expect(resLast.status).toBe(400);
+      expect(jsonLast.message).toMatch(/Minimal harus ada 1 acara tersimpan/i);
+
+      // 2. Ada 2 acara tapi confirmText salah -> tolak 400
+      pool.execute
+        .mockResolvedValueOnce([{}])
+        .mockResolvedValueOnce([
+          [
+            { id: 1, nama_acara: 'Ceritane Ruwet.', banner_name: 'ceritane_ruwet-banner1376x458.png', is_event_active: 1 },
+            { id: 2, nama_acara: 'DPR MERAKYAT', banner_name: '/uploads/banners/1796907500000-dpr.png', is_event_active: 1 },
+          ],
+        ]);
+
+      const resBadConfirm = await deleteEvent(
+        new Request('http://localhost/api/event', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: 2, confirmText: 'SALAH' }),
+        })
+      );
+      const jsonBadConfirm = await resBadConfirm.json();
+      expect(resBadConfirm.status).toBe(400);
+      expect(jsonBadConfirm.message).toMatch(/HAPUS DPR MERAKYAT/i);
+    });
+
+    it('DELETE /api/event menghapus berantai transaksi, gate log, tiket, addon, promo, acara, dan file banner', async () => {
+      const uploadedBanner = 'https://abc.public.blob.vercel-storage.com/banners/dpr.png';
+      pool.execute
+        .mockResolvedValueOnce([{}]) // CREATE TABLE IF NOT EXISTS
+        .mockResolvedValueOnce([
+          [
+            {
+              id: 1,
+              nama_acara: 'Ceritane Ruwet.',
+              tanggal_acara: '05/04/2027',
+              jam_mulai: '19.00',
+              lokasi: 'Purwokerto',
+              banner_name: 'ceritane_ruwet-banner1376x458.png',
+              is_event_active: 1,
+            },
+            {
+              id: 2,
+              nama_acara: 'DPR MERAKYAT',
+              tanggal_acara: '12/12/2026',
+              jam_mulai: '19.00',
+              lokasi: 'Cirebon',
+              banner_name: uploadedBanner,
+              is_event_active: 1,
+            },
+          ],
+        ])
+        .mockResolvedValueOnce([[{ no_invoice: 'INV-DPR-001' }]]) // SELECT related invoices
+        .mockResolvedValueOnce([{ affectedRows: 1 }]) // DELETE GATE_SCAN_LOG
+        .mockResolvedValueOnce([{ affectedRows: 2 }]) // DELETE TIKET_ITEM
+        .mockResolvedValueOnce([{ affectedRows: 1 }]) // DELETE TRANSAKSI_DETAIL
+        .mockResolvedValueOnce([{ affectedRows: 1 }]) // DELETE TRANSAKSI
+        .mockResolvedValueOnce([{ affectedRows: 3 }]) // DELETE TIKET
+        .mockResolvedValueOnce([{ affectedRows: 5 }]) // DELETE ADDON
+        .mockResolvedValueOnce([{ affectedRows: 4 }]) // DELETE PROMO
+        .mockResolvedValueOnce([{ affectedRows: 1 }]); // DELETE EVENT_CONFIG
+
+      const res = await deleteEvent(
+        new Request('http://localhost/api/event', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: 2, confirmText: 'HAPUS DPR MERAKYAT' }),
+        })
+      );
+      const json = await res.json();
+
+      expect(res.status).toBe(200);
+      expect(json.success).toBe(true);
+      expect(json.data.id).toBe(2);
+      expect(json.data.deletedTransactions).toBe(1);
+      expect(json.data.bannerDeleted).toBe(true);
+      expect(json.events).toHaveLength(1);
+      expect(json.events[0].id).toBe(1);
+      expect(deleteStoredBanner).toHaveBeenCalledWith(uploadedBanner);
+    });
+
+    it('DELETE /api/event/banner menghapus banner draft dan melindungi banner yang masih dipakai di DB', async () => {
+      const draftBanner = '/uploads/banners/1796907500000-draft.png';
+      pool.execute.mockResolvedValueOnce([[{ total: 0 }]]);
+      const resDraft = await deleteEventBanner(
+        new Request('http://localhost/api/event/banner', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ bannerName: draftBanner }),
+        })
+      );
+      const jsonDraft = await resDraft.json();
+      expect(resDraft.status).toBe(200);
+      expect(jsonDraft.data.deleted).toBe(true);
+      expect(deleteStoredBanner).toHaveBeenCalledWith(draftBanner);
+
+      jest.clearAllMocks();
+      const savedBanner = '/uploads/banners/1796907500000-saved.png';
+      pool.execute.mockResolvedValueOnce([[{ total: 1 }]]);
+      const resSaved = await deleteEventBanner(
+        new Request('http://localhost/api/event/banner', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ bannerName: savedBanner }),
+        })
+      );
+      const jsonSaved = await resSaved.json();
+      expect(resSaved.status).toBe(200);
+      expect(jsonSaved.data.deleted).toBe(false);
+      expect(jsonSaved.data.deferred).toBe(true);
+      expect(deleteStoredBanner).not.toHaveBeenCalled();
     });
 
     it('proxy mengizinkan GET /api/event secara publik dan membatasi PUT /api/event khusus admin', async () => {

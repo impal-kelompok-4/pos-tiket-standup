@@ -70,6 +70,14 @@ describe('AdminDashboardPage Component - Dasbor Admin Terpadu 4 Tab', () => {
     global.fetch = jest.fn((url, options) => {
       const urlStr = String(url);
 
+      if (urlStr.includes('/api/event/banner') && options?.method === 'DELETE') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ success: true, data: { deleted: true } }),
+        });
+      }
+
       if (urlStr.includes('/api/event/banner') && options?.method === 'POST') {
         return Promise.resolve({
           ok: true,
@@ -87,6 +95,21 @@ describe('AdminDashboardPage Component - Dasbor Admin Terpadu 4 Tab', () => {
       }
 
       if (urlStr.includes('/api/event')) {
+        if (options?.method === 'DELETE') {
+          const payload = JSON.parse(options.body);
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                success: true,
+                message: 'Acara berhasil dihapus permanen.',
+                data: { id: payload.id, deletedTransactions: 1, bannerDeleted: true },
+                events: [mockEvent],
+              }),
+          });
+        }
+
         if (options?.method === 'POST') {
           const payload = JSON.parse(options.body);
           const created = { ...payload, id: 2 };
@@ -653,6 +676,133 @@ describe('AdminDashboardPage Component - Dasbor Admin Terpadu 4 Tab', () => {
           String(url).includes('/api/promos?kode=KETAWA10') && opts?.method === 'DELETE'
       );
       expect(delPromoCall).toBeDefined();
+    });
+  });
+
+  it('menu titik tiga di Detail Acara membuka opsi Hapus Acara (merah) dengan modal konfirmasi ketik pernyataan', async () => {
+    const secondEvent = {
+      id: 2,
+      namaAcara: 'DPR MERAKYAT',
+      tanggalAcara: '12/12/2026',
+      jamMulai: '19.00',
+      lokasi: 'Cirebon',
+      bannerName: '/uploads/banners/1796907500000-dpr.png',
+      isEventActive: true,
+    };
+
+    const baseFetch = global.fetch;
+    global.fetch = jest.fn((url, options) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/api/event') && !urlStr.includes('/banner') && (!options || options.method === 'GET')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              success: true,
+              data: secondEvent,
+              events: [mockEvent, secondEvent],
+            }),
+        });
+      }
+      return baseFetch(url, options);
+    });
+
+    render(<AdminDashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Nama Acara/i)).toHaveValue('DPR MERAKYAT');
+    });
+
+    // Klik titik tiga pada kontainer Detail Acara
+    fireEvent.click(screen.getByRole('button', { name: /Opsi acara/i }));
+    const deleteMenuItem = screen.getByRole('menuitem', { name: /Hapus Acara/i });
+    expect(deleteMenuItem).toBeInTheDocument();
+    expect(deleteMenuItem.className).toMatch(/text-\[#b91c1c\]/);
+
+    // Buka modal konfirmasi hapus acara
+    fireEvent.click(deleteMenuItem);
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByText('HAPUS DPR MERAKYAT')).toBeInTheDocument();
+
+    const confirmBtn = screen.getByRole('button', { name: /Hapus Permanen/i });
+    expect(confirmBtn).toBeDisabled();
+
+    // Ketik teks salah -> tetap nonaktif
+    const confirmInput = screen.getByLabelText(/Ketik pernyataan konfirmasi hapus acara/i);
+    fireEvent.change(confirmInput, { target: { value: 'HAPUS SALAH' } });
+    expect(confirmBtn).toBeDisabled();
+
+    // Ketik teks benar -> aktif dan kirim DELETE /api/event
+    fireEvent.change(confirmInput, { target: { value: 'HAPUS DPR MERAKYAT' } });
+    expect(confirmBtn).not.toBeDisabled();
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => {
+      const deleteEventCall = global.fetch.mock.calls.find(
+        ([url, opts]) =>
+          String(url).includes('/api/event') &&
+          !String(url).includes('/banner') &&
+          opts?.method === 'DELETE'
+      );
+      expect(deleteEventCall).toBeDefined();
+      expect(JSON.parse(deleteEventCall[1].body)).toEqual({
+        id: 2,
+        confirmText: 'HAPUS DPR MERAKYAT',
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(screen.getByLabelText(/Nama Acara/i)).toHaveValue('Ceritane Ruwet. - Purwokerto Tour');
+    });
+  });
+
+  it('hapus gambar banner draft memanggil DELETE /api/event/banner dan unggah ulang mengirimkan replaceDraftBanner', async () => {
+    render(<AdminDashboardPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Kategori Tiket & Kuota/i)).toBeInTheDocument();
+    });
+
+    // Masuk mode Tambah Acara
+    fireEvent.click(screen.getByRole('button', { name: /Tambah Acara/i }));
+
+    // Unggah gambar pertama
+    const file1 = new File(['img-1'], 'banner-1.png', { type: 'image/png' });
+    fireEvent.change(screen.getByLabelText(/Unggah banner acara/i), {
+      target: { files: [file1] },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Hapus gambar banner/i })).toBeInTheDocument();
+    });
+
+    // Langsung unggah gambar kedua tanpa menghapus pertama -> kirim replaceDraftBanner
+    const file2 = new File(['img-2'], 'banner-2.png', { type: 'image/png' });
+    fireEvent.change(screen.getByLabelText(/Unggah banner acara/i), {
+      target: { files: [file2] },
+    });
+
+    await waitFor(() => {
+      const postBannerCalls = global.fetch.mock.calls.filter(
+        ([url, opts]) => String(url).includes('/api/event/banner') && opts?.method === 'POST'
+      );
+      expect(postBannerCalls.length).toBe(2);
+      expect(postBannerCalls[1][1].body.get('replaceDraftBanner')).toBe(
+        '/uploads/banners/1796907500000-poster-baru.png'
+      );
+      expect(screen.getByRole('button', { name: /Hapus gambar banner/i })).not.toBeDisabled();
+    });
+
+    // Klik tombol Hapus gambar banner -> panggil DELETE /api/event/banner
+    fireEvent.click(screen.getByRole('button', { name: /Hapus gambar banner/i }));
+    await waitFor(() => {
+      const delBannerCall = global.fetch.mock.calls.find(
+        ([url, opts]) => String(url).includes('/api/event/banner') && opts?.method === 'DELETE'
+      );
+      expect(delBannerCall).toBeDefined();
+      expect(screen.getByText(/Belum ada banner diunggah/i)).toBeInTheDocument();
     });
   });
 });

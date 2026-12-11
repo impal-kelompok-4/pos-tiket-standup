@@ -15,6 +15,8 @@ import { Tiket } from '@/models/Tiket';
 import { Addon } from '@/models/Addon';
 import { Promo } from '@/models/Promo';
 import { resolveBannerUrl } from '@/lib/banner';
+import { deleteStoredBanner, isManagedBannerAsset } from '@/lib/bannerStorage';
+import { withAcidTransaction } from '@/lib/dbTransaction';
 
 const DEFAULT_EVENT_CONFIG = {
   id: 1,
@@ -95,6 +97,23 @@ export async function GET(request) {
     );
 
     if (!rows || rows.length === 0) {
+      try {
+        await pool.execute(
+          `INSERT IGNORE INTO EVENT_CONFIG (id, nama_acara, tanggal_acara, jam_mulai, lokasi, banner_name, is_event_active)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [
+            DEFAULT_EVENT_CONFIG.id,
+            DEFAULT_EVENT_CONFIG.namaAcara,
+            DEFAULT_EVENT_CONFIG.tanggalAcara,
+            DEFAULT_EVENT_CONFIG.jamMulai,
+            DEFAULT_EVENT_CONFIG.lokasi,
+            DEFAULT_EVENT_CONFIG.bannerName,
+            DEFAULT_EVENT_CONFIG.isEventActive ? 1 : 0,
+          ]
+        );
+      } catch {
+        // Abaikan jika gagal seed otomatis (mis. mode read-only)
+      }
       const fallbackEvents = [
         {
           ...DEFAULT_EVENT_CONFIG,
@@ -416,8 +435,21 @@ export async function PUT(request) {
       isEventActive,
     };
 
+    let previousBannerName = '';
     try {
       await ensureEventTable();
+      try {
+        const [prevRows] = await pool.execute(
+          'SELECT banner_name FROM EVENT_CONFIG WHERE id = ? LIMIT 1',
+          [id]
+        );
+        if (Array.isArray(prevRows) && prevRows.length > 0) {
+          previousBannerName = String(prevRows[0]?.banner_name || '').trim();
+        }
+      } catch {
+        previousBannerName = '';
+      }
+
       const upsertSql = `
         INSERT INTO EVENT_CONFIG (id, nama_acara, tanggal_acara, jam_mulai, lokasi, banner_name, is_event_active)
         VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -438,6 +470,27 @@ export async function PUT(request) {
         bannerName,
         isEventActive ? 1 : 0,
       ]);
+
+      // Jika banner acara diganti, otomatis hapus file banner lama agar hanya 1 gambar per acara
+      if (
+        previousBannerName &&
+        previousBannerName !== bannerName &&
+        isManagedBannerAsset(previousBannerName)
+      ) {
+        let stillUsedElsewhere = false;
+        try {
+          const [refRows] = await pool.execute(
+            'SELECT COUNT(*) AS total FROM EVENT_CONFIG WHERE banner_name = ? AND id <> ?',
+            [previousBannerName, id]
+          );
+          stillUsedElsewhere = Number(refRows?.[0]?.total || 0) > 0;
+        } catch {
+          stillUsedElsewhere = false;
+        }
+        if (!stillUsedElsewhere) {
+          await deleteStoredBanner(previousBannerName);
+        }
+      }
     } catch (dbErr) {
       if (!(dbErr.code === 'ECONNREFUSED' || dbErr.message?.includes('ECONNREFUSED'))) {
         throw dbErr;
@@ -458,6 +511,169 @@ export async function PUT(request) {
       {
         success: false,
         message: 'Gagal menyimpan detail acara.',
+        error: error.message,
+      },
+      { status: 500 }
+    );
+  }
+}
+
+export async function DELETE(request) {
+  try {
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {
+      body = {};
+    }
+
+    const searchParams = request?.url ? new URL(request.url).searchParams : null;
+    const rawId = body?.id ?? searchParams?.get('id');
+    const targetId = Number(rawId);
+    const confirmText = String(body?.confirmText ?? body?.confirm_text ?? '').trim();
+
+    if (!Number.isInteger(targetId) || targetId <= 0) {
+      return NextResponse.json(
+        { success: false, message: 'ID acara yang akan dihapus tidak valid.' },
+        { status: 400 }
+      );
+    }
+
+    await ensureEventTable();
+
+    const txResult = await withAcidTransaction(async (conn) => {
+      const db = conn || pool;
+      const [eventRows] = await db.execute(
+        'SELECT id, nama_acara, tanggal_acara, jam_mulai, lokasi, banner_name, is_event_active FROM EVENT_CONFIG ORDER BY id ASC'
+      );
+
+      const allEvents = Array.isArray(eventRows) ? eventRows : [];
+      const targetEvent = allEvents.find((ev) => Number(ev.id) === targetId);
+      if (!targetEvent) {
+        return {
+          success: false,
+          status: 404,
+          message: 'Acara yang ingin dihapus tidak ditemukan.',
+        };
+      }
+
+      if (allEvents.length <= 1) {
+        return {
+          success: false,
+          status: 400,
+          message:
+            'Minimal harus ada 1 acara tersimpan. Buat acara pengganti terlebih dahulu atau nonaktifkan status Acara aktif.',
+        };
+      }
+
+      const expectedConfirm = `HAPUS ${String(targetEvent.nama_acara || '').trim()}`;
+      if (confirmText !== expectedConfirm) {
+        return {
+          success: false,
+          status: 400,
+          message: `Konfirmasi tidak sesuai. Ketik "${expectedConfirm}" untuk menghapus acara ini.`,
+        };
+      }
+
+      // 1. Kumpulkan seluruh nomor invoice yang terhubung ke acara ini
+      const [invoiceRows] = await db.execute(
+        `
+          SELECT DISTINCT t.no_invoice
+          FROM TRANSAKSI t
+          LEFT JOIN TRANSAKSI_DETAIL td ON td.no_invoice = t.no_invoice
+          LEFT JOIN TIKET tk ON td.id_tiket = tk.id
+          LEFT JOIN ADDON ad ON td.id_addon = ad.id
+          LEFT JOIN PROMO pr ON t.kode_promo = pr.kode_promo
+          WHERE tk.event_id = ? OR ad.event_id = ? OR pr.event_id = ?
+        `,
+        [targetId, targetId, targetId]
+      );
+      const invoices = (Array.isArray(invoiceRows) ? invoiceRows : [])
+        .map((r) => r.no_invoice)
+        .filter(Boolean);
+
+      // 2. Hapus riwayat pemindaian gate milik acara ini
+      try {
+        await db.execute('DELETE FROM GATE_SCAN_LOG WHERE event_id = ?', [targetId]);
+      } catch (gateErr) {
+        if (gateErr?.code !== 'ER_NO_SUCH_TABLE') {
+          throw gateErr;
+        }
+      }
+
+      // 3. Hapus e-tiket, detail transaksi, dan header transaksi terkait acara ini
+      if (invoices.length > 0) {
+        const placeholders = invoices.map(() => '?').join(', ');
+        await db.execute(
+          `DELETE FROM TIKET_ITEM WHERE id_detail IN (SELECT id_detail FROM TRANSAKSI_DETAIL WHERE no_invoice IN (${placeholders}))`,
+          invoices
+        );
+        await db.execute(
+          `DELETE FROM TRANSAKSI_DETAIL WHERE no_invoice IN (${placeholders})`,
+          invoices
+        );
+        await db.execute(
+          `DELETE FROM TRANSAKSI WHERE no_invoice IN (${placeholders})`,
+          invoices
+        );
+      }
+
+      // 4. Hapus master tiket, add-on, promo, lalu konfigurasi acara
+      await db.execute('DELETE FROM TIKET WHERE event_id = ?', [targetId]);
+      await db.execute('DELETE FROM ADDON WHERE event_id = ?', [targetId]);
+      await db.execute('DELETE FROM PROMO WHERE event_id = ?', [targetId]);
+      await db.execute('DELETE FROM EVENT_CONFIG WHERE id = ?', [targetId]);
+
+      const remainingEvents = allEvents
+        .filter((ev) => Number(ev.id) !== targetId)
+        .map(mapEventRow);
+
+      const bannerStillReferenced = remainingEvents.some(
+        (ev) => String(ev.bannerName || '').trim() === String(targetEvent.banner_name || '').trim()
+      );
+
+      return {
+        success: true,
+        status: 200,
+        targetEvent,
+        remainingEvents,
+        deletedTransactions: invoices.length,
+        shouldDeleteBanner: !bannerStillReferenced,
+      };
+    });
+
+    if (!txResult.success) {
+      return NextResponse.json(
+        { success: false, message: txResult.message },
+        { status: txResult.status || 400 }
+      );
+    }
+
+    let bannerDeleted = false;
+    if (txResult.shouldDeleteBanner && txResult.targetEvent?.banner_name) {
+      bannerDeleted = await deleteStoredBanner(txResult.targetEvent.banner_name);
+    }
+
+    return NextResponse.json(
+      {
+        success: true,
+        message: `Acara "${txResult.targetEvent.nama_acara}" beserta seluruh data terkait berhasil dihapus permanen.`,
+        data: {
+          id: targetId,
+          namaAcara: txResult.targetEvent.nama_acara,
+          deletedTransactions: txResult.deletedTransactions,
+          bannerDeleted,
+        },
+        events: txResult.remainingEvents,
+      },
+      { status: 200 }
+    );
+  } catch (error) {
+    console.error('Terjadi galat pada DELETE /api/event:', error);
+    return NextResponse.json(
+      {
+        success: false,
+        message: 'Gagal menghapus acara.',
         error: error.message,
       },
       { status: 500 }
