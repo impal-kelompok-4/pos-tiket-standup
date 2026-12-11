@@ -141,6 +141,18 @@ export async function POST(request) {
 
     // Petakan midtrans_order_id (misal INV-...-M2 setelah ubah metode bayar) kembali ke no_invoice
     let resolvedInvoice = String(noInvoice).trim();
+
+    // Balas 200 OK untuk uji coba "Test notification URL" resmi dari Midtrans Dashboard
+    if (resolvedInvoice.startsWith('payment_notif_test_')) {
+      return NextResponse.json(
+        {
+          success: true,
+          message: 'Test notification webhook Midtrans berhasil diterima.',
+          data: { order_id: resolvedInvoice, status: rawStatus },
+        },
+        { status: 200 }
+      );
+    }
     if (/-M\d+$/.test(resolvedInvoice)) {
       const matchedTrx = await Transaksi.findByMidtransOrderId(resolvedInvoice);
       if (matchedTrx?.no_invoice) {
