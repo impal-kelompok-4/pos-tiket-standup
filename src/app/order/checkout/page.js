@@ -48,7 +48,7 @@ function readInitialUserIdentity() {
 export default function OrderCheckoutPage() {
   const router = useRouter();
 
-  const [tickets] = useState(() => {
+  const [tickets, setTickets] = useState(() => {
     if (typeof window === 'undefined') return [];
     try {
       const saved = sessionStorage.getItem('impal_order_tickets_data');
@@ -58,7 +58,7 @@ export default function OrderCheckoutPage() {
     }
   });
 
-  const [addons] = useState(() => {
+  const [addons, setAddons] = useState(() => {
     if (typeof window === 'undefined') return [];
     try {
       const saved = sessionStorage.getItem('impal_order_addons_data');
@@ -68,7 +68,7 @@ export default function OrderCheckoutPage() {
     }
   });
 
-  const [selectedEvent] = useState(() => {
+  const [selectedEvent, setSelectedEvent] = useState(() => {
     if (typeof window === 'undefined') return null;
     try {
       const saved = sessionStorage.getItem('impal_order_event');
@@ -92,6 +92,45 @@ export default function OrderCheckoutPage() {
     initialIdentity.autoFilled
   );
   const [formErrors, setFormErrors] = useState({});
+
+  const [promoCodeInput, setPromoCodeInput] = useState('');
+  const [activePromo, setActivePromo] = useState(null);
+  const [promoError, setPromoError] = useState('');
+  const [validatingPromo, setValidatingPromo] = useState(false);
+
+  const [activePendingInvoice, setActivePendingInvoice] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    try {
+      return sessionStorage.getItem('impal_active_pending_invoice') || '';
+    } catch {
+      return '';
+    }
+  });
+
+  // Sinkronkan ulang keranjang dari sessionStorage setiap kali halaman menjadi aktif
+  // (penting di Next.js 16 / React Activity saat user klik Prev -> ubah jumlah -> kembali ke Checkout)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const savedTickets = sessionStorage.getItem('impal_order_tickets_data');
+      const parsedTickets = savedTickets ? JSON.parse(savedTickets) : [];
+      setTickets(Array.isArray(parsedTickets) ? parsedTickets : []);
+
+      const savedAddons = sessionStorage.getItem('impal_order_addons_data');
+      const parsedAddons = savedAddons ? JSON.parse(savedAddons) : [];
+      setAddons(Array.isArray(parsedAddons) ? parsedAddons : []);
+
+      const savedEvent = sessionStorage.getItem('impal_order_event');
+      setSelectedEvent(savedEvent ? JSON.parse(savedEvent) : null);
+
+      setActivePendingInvoice(
+        sessionStorage.getItem('impal_active_pending_invoice') || ''
+      );
+      setPromoError('');
+    } catch {
+      // Abaikan galat pembacaan sessionStorage
+    }
+  }, []);
 
   // Sinkronisasi nama & email akun login aktif dari server (/api/auth/me)
   useEffect(() => {
@@ -125,20 +164,6 @@ export default function OrderCheckoutPage() {
       ignore = true;
     };
   }, []);
-
-  const [promoCodeInput, setPromoCodeInput] = useState('');
-  const [activePromo, setActivePromo] = useState(null);
-  const [promoError, setPromoError] = useState('');
-  const [validatingPromo, setValidatingPromo] = useState(false);
-
-  const [activePendingInvoice] = useState(() => {
-    if (typeof window === 'undefined') return '';
-    try {
-      return sessionStorage.getItem('impal_active_pending_invoice') || '';
-    } catch {
-      return '';
-    }
-  });
 
   const [paymentMethod, setPaymentMethod] = useState('QRIS'); // 'QRIS' | 'VA'
   const [vaBank, setVaBank] = useState('bca'); // 'bca' | 'bni' | 'bri'

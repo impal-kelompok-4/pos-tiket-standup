@@ -503,34 +503,6 @@ export default function GatePage() {
                         {verifying ? 'Cek...' : 'Validasi'}
                       </button>
                     </form>
-
-                    {/* Demo Presets for Evaluation */}
-                    <div className="flex flex-wrap gap-2 pt-1">
-                      <button
-                        type="button"
-                        disabled={scanLocked}
-                        onClick={() => handlePresetClick('QRHASH-3c4e5f6a-003')}
-                        className="px-2.5 py-1.5 rounded-[6px] bg-[#dcfce7] text-[#15803d] text-xs font-medium hover:bg-emerald-200 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                      >
-                        [1] Tiket Sah (200)
-                      </button>
-                      <button
-                        type="button"
-                        disabled={scanLocked}
-                        onClick={() => handlePresetClick('QRHASH-8f9d2a1b-001')}
-                        className="px-2.5 py-1.5 rounded-[6px] bg-[#ffe2e2] text-[#b91c1c] text-xs font-medium hover:bg-red-200 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                      >
-                        [2] Sudah Dipakai (409)
-                      </button>
-                      <button
-                        type="button"
-                        disabled={scanLocked}
-                        onClick={() => handlePresetClick('QRHASH-INVALID-000')}
-                        className="px-2.5 py-1.5 rounded-[6px] bg-[#e4e4e7] text-[#3f3f47] text-xs font-medium hover:bg-[#d4d4d8] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                      >
-                        [3] Tiket Palsu (404)
-                      </button>
-                    </div>
                   </section>
 
                   {/* Card 2: Hasil Validasi Tiket */}
