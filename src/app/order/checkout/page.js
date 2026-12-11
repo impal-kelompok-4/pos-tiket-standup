@@ -343,6 +343,11 @@ export default function OrderCheckoutPage() {
         {/* Main Card (Figma 246:2652) */}
         <form
           onSubmit={handleSubmitCheckout}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && e.target?.tagName === 'INPUT') {
+              e.preventDefault();
+            }
+          }}
           className="bg-[#fafafa] border border-[#e4e4e7] rounded-[16px] p-6 shadow-[0_1px_1.5px_rgba(0,0,0,0.1)] flex flex-col gap-6"
         >
           {/* Progress Bar: Langkah 3 dari 5 */}
