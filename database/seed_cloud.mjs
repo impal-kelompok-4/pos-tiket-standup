@@ -81,6 +81,42 @@ try {
   await conn.query(`USE \`${dbName}\``);
   console.log(`Schema & seed berhasil di-import ke database "${dbName}".`);
 
+  // 1b. Pastikan tabel EVENT_CONFIG ada & acara default id=1 (Ceritane Ruwet.) ter-seed
+  //     sehingga acara baru yang dibuat Admin selalu mendapat id >= 2 dan tidak mewarisi tiket seed id=1.
+  await conn.query(`
+    DROP TABLE IF EXISTS EVENT_CONFIG;
+    CREATE TABLE EVENT_CONFIG (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      nama_acara VARCHAR(150) NOT NULL,
+      tanggal_acara VARCHAR(30) NOT NULL,
+      jam_mulai VARCHAR(20) NOT NULL,
+      lokasi VARCHAR(120) NOT NULL,
+      banner_name VARCHAR(255) NOT NULL,
+      is_event_active TINYINT(1) NOT NULL DEFAULT 1,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB;
+  `);
+  await conn.execute(
+    `INSERT INTO EVENT_CONFIG (id, nama_acara, tanggal_acara, jam_mulai, lokasi, banner_name, is_event_active)
+     VALUES (1, 'Ceritane Ruwet. - Purwokerto Tour', '05/04/2027', '19.00', 'Purwokerto', 'ceritane_ruwet-banner1376x458.png', 1)`
+  );
+
+  // Pastikan kolom multi-event (event_id & total_kuota) siap di TIKET, ADDON, PROMO
+  const migrations = [
+    ['TIKET', 'event_id', 'ALTER TABLE TIKET ADD COLUMN event_id INT NOT NULL DEFAULT 1'],
+    ['TIKET', 'total_kuota', 'ALTER TABLE TIKET ADD COLUMN total_kuota INT NOT NULL DEFAULT 0'],
+    ['ADDON', 'event_id', 'ALTER TABLE ADDON ADD COLUMN event_id INT NOT NULL DEFAULT 1'],
+    ['PROMO', 'event_id', 'ALTER TABLE PROMO ADD COLUMN event_id INT NOT NULL DEFAULT 1'],
+  ];
+  for (const [table, col, ddl] of migrations) {
+    const [existing] = await conn.query(`SHOW COLUMNS FROM \`${table}\` LIKE ?`, [col]);
+    if (existing.length === 0) {
+      await conn.query(ddl);
+    }
+  }
+  await conn.query('UPDATE TIKET SET total_kuota = sisa_kuota WHERE total_kuota = 0');
+  console.log('EVENT_CONFIG (id=1: Ceritane Ruwet.) & kolom multi-event berhasil disiapkan.');
+
   // 2. Pastikan seluruh password di PENGGUNA terenkripsi bcrypt (cost 10)
   const BCRYPT_REGEX = /^\$2[aby]\$\d{2}\$/;
   const [users] = await conn.query('SELECT id, username, password_hash, role FROM PENGGUNA');

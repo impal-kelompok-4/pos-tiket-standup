@@ -95,6 +95,23 @@ export async function GET(request) {
     );
 
     if (!rows || rows.length === 0) {
+      try {
+        await pool.execute(
+          `INSERT IGNORE INTO EVENT_CONFIG (id, nama_acara, tanggal_acara, jam_mulai, lokasi, banner_name, is_event_active)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [
+            DEFAULT_EVENT_CONFIG.id,
+            DEFAULT_EVENT_CONFIG.namaAcara,
+            DEFAULT_EVENT_CONFIG.tanggalAcara,
+            DEFAULT_EVENT_CONFIG.jamMulai,
+            DEFAULT_EVENT_CONFIG.lokasi,
+            DEFAULT_EVENT_CONFIG.bannerName,
+            DEFAULT_EVENT_CONFIG.isEventActive ? 1 : 0,
+          ]
+        );
+      } catch {
+        // Abaikan jika gagal seed otomatis (mis. mode read-only)
+      }
       const fallbackEvents = [
         {
           ...DEFAULT_EVENT_CONFIG,
