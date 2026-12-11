@@ -40,7 +40,7 @@ export default function OrderAddonsPage() {
     return {};
   });
 
-  const [selectedTicketList] = useState(() => {
+  const [selectedTicketList, setSelectedTicketList] = useState(() => {
     if (typeof window === 'undefined') return [];
     try {
       const saved = sessionStorage.getItem('impal_order_tickets_data');
@@ -51,7 +51,7 @@ export default function OrderAddonsPage() {
     }
   });
 
-  const [selectedEvent] = useState(() => {
+  const [selectedEvent, setSelectedEvent] = useState(() => {
     if (typeof window === 'undefined') return null;
     try {
       const saved = sessionStorage.getItem('impal_order_event');
@@ -60,6 +60,31 @@ export default function OrderAddonsPage() {
       return null;
     }
   });
+
+  // Sinkronkan ulang tiket & add-on terpilih dari sessionStorage saat user kembali dari Langkah 1 atau 3
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const savedTickets = sessionStorage.getItem('impal_order_tickets_data');
+      const parsedTickets = savedTickets ? JSON.parse(savedTickets) : [];
+      setSelectedTicketList(Array.isArray(parsedTickets) ? parsedTickets : []);
+
+      const savedEvent = sessionStorage.getItem('impal_order_event');
+      setSelectedEvent(savedEvent ? JSON.parse(savedEvent) : null);
+
+      const savedAddons = sessionStorage.getItem('impal_order_addons');
+      if (savedAddons) {
+        const parsedAddons = JSON.parse(savedAddons);
+        if (typeof parsedAddons === 'object' && parsedAddons !== null) {
+          setSelectedAddons(parsedAddons);
+        }
+      } else {
+        setSelectedAddons({});
+      }
+    } catch {
+      // Abaikan galat pembacaan sessionStorage
+    }
+  }, []);
 
   useEffect(() => {
     let ignore = false;
