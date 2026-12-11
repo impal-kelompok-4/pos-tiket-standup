@@ -11,6 +11,7 @@
 import { NextResponse } from 'next/server';
 import { mkdir, writeFile } from 'fs/promises';
 import path from 'path';
+import { put } from '@vercel/blob';
 
 const ALLOWED_MIME_EXT = {
   'image/png': 'png',
@@ -72,11 +73,21 @@ export async function POST(request) {
 
     const safeBase = sanitizeBaseName(file.name);
     const uniqueName = `${Date.now()}-${safeBase}.${ext}`;
-    const uploadDir = path.join(process.cwd(), 'public', 'uploads', 'banners');
-    await mkdir(uploadDir, { recursive: true });
-    await writeFile(path.join(uploadDir, uniqueName), buffer);
 
-    const bannerPath = `/uploads/banners/${uniqueName}`;
+    let bannerPath;
+    if (process.env.BLOB_READ_WRITE_TOKEN) {
+      const blob = await put(`banners/${uniqueName}`, buffer, {
+        access: 'public',
+        contentType: mimeType,
+      });
+      bannerPath = blob.url;
+    } else {
+      const uploadDir = path.join(process.cwd(), 'public', 'uploads', 'banners');
+      await mkdir(uploadDir, { recursive: true });
+      await writeFile(path.join(uploadDir, uniqueName), buffer);
+      bannerPath = `/uploads/banners/${uniqueName}`;
+    }
+
     return NextResponse.json(
       {
         success: true,
