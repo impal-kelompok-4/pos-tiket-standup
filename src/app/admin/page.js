@@ -108,10 +108,20 @@ export default function AdminDashboardPage() {
 
   const [eventDetails, setEventDetails] = useState(DEFAULT_EVENT);
   const [uploadingBanner, setUploadingBanner] = useState(false);
+  const [deletingBanner, setDeletingBanner] = useState(false);
+  const [draftBannerName, setDraftBannerName] = useState('');
+
+  // Menu titik tiga Detail Acara & Modal konfirmasi Hapus Acara
+  const [eventMenuOpen, setEventMenuOpen] = useState(false);
+  const [deleteEventModalOpen, setDeleteEventModalOpen] = useState(false);
+  const [deleteConfirmInput, setDeleteConfirmInput] = useState('');
+  const [isDeletingEvent, setIsDeletingEvent] = useState(false);
 
   const eventNameInputRef = useRef(null);
   const newCategoryInputRef = useRef(null);
   const bannerFileInputRef = useRef(null);
+  const eventMenuRef = useRef(null);
+  const deleteConfirmInputRef = useRef(null);
 
   // Tab 2: Add-ons
   const [addons, setAddons] = useState([
@@ -202,6 +212,44 @@ export default function AdminDashboardPage() {
       return () => clearTimeout(timer);
     }
   }, [feedback]);
+
+  useEffect(() => {
+    if (!eventMenuOpen) return undefined;
+    const handleOutsideClick = (event) => {
+      if (eventMenuRef.current && !eventMenuRef.current.contains(event.target)) {
+        setEventMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        setEventMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [eventMenuOpen]);
+
+  useEffect(() => {
+    if (!deleteEventModalOpen) return undefined;
+    const timer = setTimeout(() => {
+      deleteConfirmInputRef.current?.focus();
+    }, 0);
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape' && !isDeletingEvent) {
+        setDeleteEventModalOpen(false);
+        setDeleteConfirmInput('');
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [deleteEventModalOpen, isDeletingEvent]);
 
   useEffect(() => {
     const now = new Date();
@@ -569,11 +617,30 @@ export default function AdminDashboardPage() {
     await loadReportData(reportEventFilter, nextStart, nextEnd);
   };
 
+  const cleanupDraftBanner = async (bannerToDelete) => {
+    const clean = String(bannerToDelete || '').trim();
+    if (!clean) return;
+    try {
+      await fetch('/api/event/banner', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bannerName: clean }),
+      });
+    } catch {
+      // Abaikan galat pembersihan latar belakang
+    }
+  };
+
   const handleSelectEventChange = async (eventIdValue) => {
+    if (draftBannerName) {
+      cleanupDraftBanner(draftBannerName);
+      setDraftBannerName('');
+    }
     const nextId = Number(eventIdValue);
     setSelectedEventId(nextId);
     setIsCreatingEvent(false);
     setIsEditingEvent(false);
+    setEventMenuOpen(false);
     setEditingTicketId(null);
     setIsAddingCategory(false);
     setEditingAddonId(null);
@@ -592,9 +659,14 @@ export default function AdminDashboardPage() {
   };
 
   const handleStartCreateEvent = () => {
+    if (draftBannerName) {
+      cleanupDraftBanner(draftBannerName);
+      setDraftBannerName('');
+    }
     setActiveTab('events');
     setIsCreatingEvent(true);
     setIsEditingEvent(true);
+    setEventMenuOpen(false);
     setEditingTicketId(null);
     setIsAddingCategory(false);
     setEventDetails({
@@ -613,6 +685,10 @@ export default function AdminDashboardPage() {
   };
 
   const handleCancelEventEdit = () => {
+    if (draftBannerName) {
+      cleanupDraftBanner(draftBannerName);
+      setDraftBannerName('');
+    }
     setIsCreatingEvent(false);
     setIsEditingEvent(false);
     const current = events.find((ev) => Number(ev.id) === Number(selectedEventId));
@@ -648,6 +724,9 @@ export default function AdminDashboardPage() {
     try {
       const formData = new FormData();
       formData.append('file', file);
+      if (draftBannerName) {
+        formData.append('replaceDraftBanner', draftBannerName);
+      }
       const res = await fetch('/api/event/banner', {
         method: 'POST',
         body: formData,
@@ -655,6 +734,7 @@ export default function AdminDashboardPage() {
       const json = await res.json();
       if (res.ok && json.success && json.data?.bannerName) {
         if (!isCreatingEvent) setIsEditingEvent(true);
+        setDraftBannerName(json.data.bannerName);
         setEventDetails((prev) => ({
           ...prev,
           bannerName: json.data.bannerName,
@@ -678,6 +758,134 @@ export default function AdminDashboardPage() {
     } finally {
       setUploadingBanner(false);
       e.target.value = '';
+    }
+  };
+
+  const handleRemoveBanner = async () => {
+    const currentBanner = String(eventDetails.bannerName || '').trim();
+    if (!currentBanner) return;
+
+    const isUnsavedDraft = Boolean(draftBannerName && currentBanner === draftBannerName);
+    if (isUnsavedDraft) {
+      setDeletingBanner(true);
+      try {
+        await fetch('/api/event/banner', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ bannerName: currentBanner }),
+        });
+        setDraftBannerName('');
+      } catch {
+        // Tetap kosongkan di UI agar admin dapat mengunggah ulang
+      } finally {
+        setDeletingBanner(false);
+      }
+    }
+
+    if (!isCreatingEvent) {
+      setIsEditingEvent(true);
+    }
+    setEventDetails((prev) => ({
+      ...prev,
+      bannerName: '',
+      bannerUrl: '',
+    }));
+    setFeedback({
+      type: 'success',
+      message: isUnsavedDraft
+        ? 'Gambar banner berhasil dihapus dari penyimpanan.'
+        : 'Gambar banner dikosongkan. Unggah gambar pengganti lalu klik Simpan untuk mengganti banner lama.',
+    });
+  };
+
+  const handleOpenDeleteEventModal = () => {
+    setEventMenuOpen(false);
+    if (events.length <= 1) {
+      setFeedback({
+        type: 'error',
+        message:
+          'Minimal harus ada 1 acara tersimpan. Buat acara pengganti terlebih dahulu atau nonaktifkan status Acara aktif.',
+      });
+      return;
+    }
+    setDeleteConfirmInput('');
+    setDeleteEventModalOpen(true);
+  };
+
+  const handleConfirmDeleteEvent = async (e) => {
+    e.preventDefault();
+    const expectedConfirm = `HAPUS ${String(selectedEventName || '').trim()}`;
+    if (deleteConfirmInput.trim() !== expectedConfirm) {
+      setFeedback({
+        type: 'error',
+        message: `Konfirmasi tidak sesuai. Ketik "${expectedConfirm}" untuk melanjutkan.`,
+      });
+      return;
+    }
+
+    setIsDeletingEvent(true);
+    try {
+      const res = await fetch('/api/event', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: selectedEventId,
+          confirmText: deleteConfirmInput.trim(),
+        }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        if (draftBannerName) {
+          cleanupDraftBanner(draftBannerName);
+          setDraftBannerName('');
+        }
+        const remaining = Array.isArray(json.events)
+          ? json.events
+          : events.filter((ev) => Number(ev.id) !== Number(selectedEventId));
+        setEvents(remaining);
+        setDeleteEventModalOpen(false);
+        setDeleteConfirmInput('');
+        setIsCreatingEvent(false);
+        setIsEditingEvent(false);
+        setEditingTicketId(null);
+        setIsAddingCategory(false);
+        setEditingAddonId(null);
+        setEditingPromoCode(null);
+
+        const nextEvent = remaining[0];
+        if (nextEvent) {
+          setSelectedEventId(nextEvent.id);
+          setEventDetails(nextEvent);
+          const nextReportFilter =
+            reportEventFilter === String(selectedEventId) ? 'all' : reportEventFilter;
+          setReportEventFilter(nextReportFilter);
+          await Promise.all([
+            loadTicketsForEvent(nextEvent.id),
+            loadAddonsForEvent(nextEvent.id),
+            loadPromosForEvent(nextEvent.id),
+            loadReportData(nextReportFilter, reportStartDate, reportEndDate),
+          ]);
+        }
+
+        setFeedback({
+          type: 'success',
+          message:
+            json.message ||
+            `Acara "${selectedEventName}" beserta seluruh data terkait berhasil dihapus.`,
+        });
+      } else {
+        setFeedback({
+          type: 'error',
+          message: json.message || 'Gagal menghapus acara.',
+        });
+      }
+    } catch {
+      setFeedback({
+        type: 'error',
+        message: 'Gagal terhubung ke server saat menghapus acara.',
+      });
+    } finally {
+      setIsDeletingEvent(false);
     }
   };
 
@@ -743,6 +951,7 @@ export default function AdminDashboardPage() {
           }
           setEditingAddonId(null);
           setEditingPromoCode(null);
+          setDraftBannerName('');
           setIsCreatingEvent(false);
           setIsEditingEvent(false);
           setFeedback({
@@ -774,6 +983,7 @@ export default function AdminDashboardPage() {
             )
           );
           setEventDetails(updatedEvent);
+          setDraftBannerName('');
           setIsEditingEvent(false);
           setFeedback({
             type: 'success',
@@ -2074,16 +2284,64 @@ export default function AdminDashboardPage() {
                   onSubmit={handleSaveEventDetails}
                   className="lg:col-span-4 bg-white border border-[#e4e4e7] rounded-[8px] p-4 shadow-[0_2px_1.25px_rgba(0,0,0,0.06)] space-y-4"
                 >
-                  <div className="flex items-center gap-2">
-                    <img
-                      src="/figma/60326.svg"
-                      alt=""
-                      aria-hidden="true"
-                      className="size-5"
-                    />
-                    <h2 className="text-lg font-semibold text-[#09090b]">
-                      {isCreatingEvent ? 'Tambah Acara Baru' : 'Detail Acara'}
-                    </h2>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <img
+                        src="/figma/60326.svg"
+                        alt=""
+                        aria-hidden="true"
+                        className="size-5"
+                      />
+                      <h2 className="text-lg font-semibold text-[#09090b]">
+                        {isCreatingEvent ? 'Tambah Acara Baru' : 'Detail Acara'}
+                      </h2>
+                    </div>
+
+                    {!isCreatingEvent && (
+                      <div ref={eventMenuRef} className="relative">
+                        <button
+                          type="button"
+                          aria-label="Opsi acara"
+                          aria-haspopup="menu"
+                          aria-expanded={eventMenuOpen}
+                          onClick={() => setEventMenuOpen((prev) => !prev)}
+                          className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-[8px] border border-transparent hover:border-[#e4e4e7] hover:bg-[#f4f4f5] text-[#52525c] hover:text-[#09090b] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563eb] cursor-pointer"
+                        >
+                          <svg
+                            xmlns="http://www.w3.org/2000/svg"
+                            viewBox="0 0 20 20"
+                            fill="currentColor"
+                            aria-hidden="true"
+                            className="size-5"
+                          >
+                            <path d="M10 3a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3ZM10 8.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3ZM11.5 15.5a1.5 1.5 0 1 0-3 0 1.5 1.5 0 0 0 3 0Z" />
+                          </svg>
+                        </button>
+
+                        {eventMenuOpen && (
+                          <div
+                            role="menu"
+                            aria-label="Menu opsi acara"
+                            className="absolute right-0 mt-1.5 w-48 rounded-[8px] bg-white border border-[#e4e4e7] shadow-md py-1 z-20"
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              disabled={events.length <= 1}
+                              onClick={handleOpenDeleteEventModal}
+                              className="w-full px-3.5 py-2.5 min-h-[40px] text-left text-sm font-medium text-[#b91c1c] hover:bg-[#fef2f2] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer flex items-center justify-between gap-2"
+                            >
+                              <span>Hapus Acara</span>
+                            </button>
+                            {events.length <= 1 && (
+                              <p className="px-3.5 pb-2 pt-0.5 text-[11px] text-[#71717b]">
+                                Minimal 1 acara harus tersimpan.
+                              </p>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   <div className="space-y-3 text-sm">
@@ -2198,25 +2456,44 @@ export default function AdminDashboardPage() {
                             {formatBannerDisplayName(eventDetails.bannerName)}
                           </span>
                         </div>
-                        <button
-                          type="button"
-                          disabled={uploadingBanner}
-                          onClick={() => {
-                            if (!isCreatingEvent && !isEditingEvent) {
-                              setIsEditingEvent(true);
-                            }
-                            bannerFileInputRef.current?.click();
-                          }}
-                          className="inline-flex items-center gap-1 min-h-[32px] px-2.5 py-1 rounded-[6px] bg-white hover:bg-zinc-50 border border-[#d4d4d8] text-xs font-medium text-[#18181b] shrink-0 cursor-pointer disabled:opacity-50"
-                        >
-                          <img
-                            src="/figma/698f2.svg"
-                            alt=""
-                            aria-hidden="true"
-                            className="size-3.5"
-                          />
-                          <span>{uploadingBanner ? 'Mengunggah...' : 'Upload'}</span>
-                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={uploadingBanner || deletingBanner}
+                            onClick={() => {
+                              if (!isCreatingEvent && !isEditingEvent) {
+                                setIsEditingEvent(true);
+                              }
+                              bannerFileInputRef.current?.click();
+                            }}
+                            className="inline-flex items-center gap-1 min-h-[32px] px-2.5 py-1 rounded-[6px] bg-white hover:bg-zinc-50 border border-[#d4d4d8] text-xs font-medium text-[#18181b] shrink-0 cursor-pointer disabled:opacity-50"
+                          >
+                            <img
+                              src="/figma/698f2.svg"
+                              alt=""
+                              aria-hidden="true"
+                              className="size-3.5"
+                            />
+                            <span>
+                              {uploadingBanner
+                                ? 'Mengunggah...'
+                                : String(eventDetails.bannerName || '').trim()
+                                ? 'Ganti'
+                                : 'Upload'}
+                            </span>
+                          </button>
+                          {String(eventDetails.bannerName || '').trim() && (
+                            <button
+                              type="button"
+                              aria-label="Hapus gambar banner"
+                              disabled={uploadingBanner || deletingBanner}
+                              onClick={handleRemoveBanner}
+                              className="inline-flex items-center justify-center min-h-[32px] px-2.5 py-1 rounded-[6px] bg-[#fef2f2] hover:bg-[#fee2e2] border border-[#fca5a5] text-xs font-medium text-[#b91c1c] shrink-0 cursor-pointer disabled:opacity-50"
+                            >
+                              {deletingBanner ? '...' : 'Hapus'}
+                            </button>
+                          )}
+                        </div>
                       </div>
                       {resolveBannerUrl(eventDetails.bannerName) && (
                         <div className="mt-2 rounded-[8px] overflow-hidden border border-[#e4e4e7] bg-[#f4f4f5] aspect-[16/6]">
@@ -3277,6 +3554,97 @@ export default function AdminDashboardPage() {
           )}
         </main>
       </div>
+
+      {/* Modal Konfirmasi Hapus Acara Permanen */}
+      {deleteEventModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !isDeletingEvent) {
+              setDeleteEventModalOpen(false);
+              setDeleteConfirmInput('');
+            }
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-event-modal-title"
+            className="w-full max-w-md bg-white rounded-[12px] border border-[#e4e4e7] shadow-lg p-6 space-y-4"
+          >
+            <div className="space-y-1.5">
+              <h2
+                id="delete-event-modal-title"
+                className="text-lg font-bold text-[#09090b]"
+              >
+                Hapus Acara Permanen
+              </h2>
+              <p className="text-sm text-[#52525c]">
+                Tindakan ini tidak dapat dibatalkan. Menghapus acara{' '}
+                <strong className="text-[#09090b]">{selectedEventName}</strong> akan
+                menghapus seluruh data terkait secara permanen:
+              </p>
+            </div>
+
+            <ul className="text-xs text-[#52525c] bg-[#f8fafc] border border-[#e4e4e7] rounded-[8px] p-3.5 space-y-1 list-disc list-inside">
+              <li>Gambar banner acara dari penyimpanan</li>
+              <li>Seluruh kategori tiket, harga, dan kuota</li>
+              <li>Katalog produk add-on dan kode promo acara</li>
+              <li>Riwayat transaksi, e-tiket, dan log pemindaian gate</li>
+            </ul>
+
+            <form onSubmit={handleConfirmDeleteEvent} className="space-y-4">
+              <div className="space-y-2">
+                <label
+                  htmlFor="delete-event-confirm-input"
+                  className="block text-xs font-medium text-[#18181b]"
+                >
+                  Ketik pernyataan berikut untuk konfirmasi:
+                </label>
+                <div className="px-3 py-2 rounded-[8px] bg-[#fef2f2] border border-[#fecaca] text-xs font-semibold text-[#b91c1c] select-all">
+                  {`HAPUS ${String(selectedEventName || '').trim()}`}
+                </div>
+                <input
+                  ref={deleteConfirmInputRef}
+                  id="delete-event-confirm-input"
+                  type="text"
+                  aria-label="Ketik pernyataan konfirmasi hapus acara"
+                  placeholder={`HAPUS ${String(selectedEventName || '').trim()}`}
+                  value={deleteConfirmInput}
+                  onChange={(e) => setDeleteConfirmInput(e.target.value)}
+                  disabled={isDeletingEvent}
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-[8px] border border-[#d4d4d8] bg-white text-sm text-[#09090b] placeholder:text-[#71717b] focus:border-[#dc2626] focus:ring-2 focus:ring-[#dc2626]/20 focus:outline-none"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-1">
+                <button
+                  type="button"
+                  disabled={isDeletingEvent}
+                  onClick={() => {
+                    setDeleteEventModalOpen(false);
+                    setDeleteConfirmInput('');
+                  }}
+                  className="min-h-[44px] px-4 py-2 rounded-[8px] border border-[#d4d4d8] bg-white hover:bg-zinc-50 text-sm font-medium text-[#18181b] disabled:opacity-50 cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={
+                    isDeletingEvent ||
+                    deleteConfirmInput.trim() !==
+                      `HAPUS ${String(selectedEventName || '').trim()}`
+                  }
+                  className="min-h-[44px] px-4 py-2 rounded-[8px] bg-[#dc2626] hover:bg-[#b91c1c] text-sm font-semibold text-white disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  {isDeletingEvent ? 'Menghapus...' : 'Hapus Permanen'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
