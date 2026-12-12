@@ -464,7 +464,10 @@ async function choosePosEvent() {
 
       render(<GatePage />);
       await chooseGateEvent();
-      fireEvent.click(screen.getByText(/\[2\] Sudah Dipakai \(409\)/i));
+      fireEvent.change(screen.getByPlaceholderText(/STUP-042-01/i), {
+        target: { value: 'QRHASH-8f9d2a1b-001' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: /^Validasi$/i }));
 
       await waitFor(() => {
         expect(screen.getByRole('status')).toBeInTheDocument();
@@ -500,7 +503,10 @@ async function choosePosEvent() {
 
       render(<GatePage />);
       await chooseGateEvent();
-      fireEvent.click(screen.getByText(/\[3\] Tiket Palsu \(404\)/i));
+      fireEvent.change(screen.getByPlaceholderText(/STUP-042-01/i), {
+        target: { value: 'QRHASH-INVALID-000' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: /^Validasi$/i }));
 
       await waitFor(() => {
         expect(screen.getByRole('status')).toBeInTheDocument();
@@ -523,7 +529,10 @@ async function choosePosEvent() {
 
       render(<GatePage />);
       await chooseGateEvent();
-      fireEvent.click(screen.getByText(/\[3\] Tiket Palsu \(404\)/i));
+      fireEvent.change(screen.getByPlaceholderText(/STUP-042-01/i), {
+        target: { value: 'QRHASH-INVALID-000' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: /^Validasi$/i }));
 
       await waitFor(() => {
         expect(screen.getByText(/Koneksi terputus/i)).toBeInTheDocument();
