@@ -13,7 +13,7 @@ import pool from '@/config/db';
 import { OrderController } from '@/controllers/OrderController';
 import { PaymentController } from '@/controllers/PaymentController';
 import { SESSION_COOKIE_NAME, verifySessionToken } from '@/lib/auth';
-import { validateTicketTierLimits } from '@/lib/orderLimits';
+import { validateTicketLimits } from '@/lib/orderLimits';
 
 export async function POST(request) {
   try {
@@ -60,8 +60,8 @@ export async function POST(request) {
       );
     }
 
-    // Validasi batas maksimal 4 tiket per kategori dalam satu transaksi (SKPL 2.4 & 5.4)
-    const ticketLimitCheck = validateTicketTierLimits(tickets);
+    // Validasi batas maksimal 4 tiket total per transaksi lintas kategori (SKPL 2.4 & 5.4)
+    const ticketLimitCheck = validateTicketLimits(tickets);
     if (!ticketLimitCheck.valid) {
       return NextResponse.json(
         {

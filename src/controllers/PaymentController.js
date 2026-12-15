@@ -17,6 +17,7 @@ import { Tiket } from '@/models/Tiket';
 import { Addon } from '@/models/Addon';
 import { Promo } from '@/models/Promo';
 import pool from '@/config/db';
+import { withAcidTransaction } from '@/lib/dbTransaction';
 import {
   isSmtpConfigured,
   isDeliverableCustomerEmail,
@@ -45,6 +46,70 @@ const EXPIRED_STATUS_ALIASES = new Set([
   'CANCELLED',
   'DENY',
 ]);
+
+/**
+ * Antrean mutex per nomor invoice (in-process) agar webhook Midtrans, polling
+ * sync_gateway, dan ubah metode pembayaran untuk invoice yang sama berjalan
+ * berurutan, bukan bersamaan.
+ */
+const invoiceLocks = new Map();
+
+async function withInvoiceLock(key, work) {
+  const prev = invoiceLocks.get(key) || Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => gate);
+  invoiceLocks.set(key, tail);
+  try {
+    await prev;
+    return await work();
+  } finally {
+    release();
+    if (invoiceLocks.get(key) === tail) {
+      invoiceLocks.delete(key);
+    }
+  }
+}
+
+function getTicketSecret() {
+  return String(
+    process.env.AUTH_SECRET ||
+      process.env.SESSION_SECRET ||
+      process.env.MIDTRANS_SERVER_KEY ||
+      'impal-ticket-secret'
+  );
+}
+
+/**
+ * Kode & hash e-tiket deterministik per slot (invoice, detail, nomor urut) sehingga
+ * penerbitan ganda dari proses yang berbeda menabrak PRIMARY/UNIQUE key MySQL
+ * (ER_DUP_ENTRY) dan tidak pernah menghasilkan tiket kedua untuk slot yang sama.
+ */
+function deriveTicketIdentity(noInvoice, idDetail, slot) {
+  const base = `${getTicketSecret()}|${noInvoice}|${idDetail}|${slot}`;
+  const code = crypto
+    .createHash('sha256')
+    .update(`code|${base}`)
+    .digest('hex')
+    .slice(0, 8)
+    .toUpperCase();
+  const hash = crypto
+    .createHash('sha256')
+    .update(`hash|${base}`)
+    .digest('hex')
+    .slice(0, 24);
+  return { kodeTiket: `TKT-${code}`, qrHash: `QRHASH-${hash}` };
+}
+
+function isDuplicateEntryError(err) {
+  return (
+    err?.code === 'ER_DUP_ENTRY' ||
+    err?.errno === 1062 ||
+    String(err?.message || '').includes('Duplicate entry')
+  );
+}
 
 export class PaymentController {
   #transactionModel;
@@ -340,7 +405,9 @@ export class PaymentController {
       );
 
       if (mapped === 'PAID' || mapped === 'EXPIRED') {
-        const webhookResult = await this.webhookNotification(invoice, mapped);
+        const webhookResult = await this.webhookNotification(invoice, mapped, {
+          gatewayOrderId,
+        });
         return {
           synced: true,
           transitioned: true,
@@ -471,6 +538,16 @@ export class PaymentController {
    * @returns {Promise<object>}
    */
   async changePaymentMethod(noInvoice, newMethod, options = {}) {
+    const key = String(noInvoice || '').trim();
+    if (!key) {
+      return this.#changePaymentMethodLocked(noInvoice, newMethod, options);
+    }
+    return withInvoiceLock(key, () =>
+      this.#changePaymentMethodLocked(noInvoice, newMethod, options)
+    );
+  }
+
+  async #changePaymentMethodLocked(noInvoice, newMethod, options = {}) {
     const invoice = String(noInvoice || '').trim();
     const targetMethod = String(newMethod || '').trim().toUpperCase();
 
@@ -530,33 +607,6 @@ export class PaymentController {
 
     const currentGatewayOrderId = existingTrx.midtrans_order_id || invoice;
 
-    if (isMidtransConfigured()) {
-      const cancelRes = await cancelTransaction(currentGatewayOrderId);
-      if (!cancelRes.ok) {
-        try {
-          const mtStatus = await getTransactionStatus(currentGatewayOrderId);
-          const mapped = mtStatus.found
-            ? mapMidtransStatus(mtStatus.transactionStatus, mtStatus.fraudStatus)
-            : null;
-          if (mapped === 'PAID') {
-            const paidRes = await this.webhookNotification(invoice, 'PAID');
-            return {
-              success: false,
-              conflict: true,
-              alreadyPaid: true,
-              status: 'PAID',
-              noInvoice: invoice,
-              tickets: paidRes.tickets || [],
-              message:
-                'Pembayaran ternyata sudah diterima oleh Midtrans. Mengarahkan ke Struk & E-Tiket.',
-            };
-          }
-        } catch {
-          // Lanjutkan membuat tagihan baru bila tagihan lama sudah expire/belum ada
-        }
-      }
-    }
-
     const suffixMatch = String(currentGatewayOrderId).match(/-M(\d+)$/);
     const nextAttempt = suffixMatch ? Number(suffixMatch[1]) + 1 : 2;
     const nextGatewayOrderId = `${invoice}-M${nextAttempt}`;
@@ -573,6 +623,37 @@ export class PaymentController {
       expiryDurationMinutes: 15,
       persistSimulation: true,
     });
+
+    // Tagihan baru sudah tersimpan (midtrans_order_id baru aktif di DB). Baru sekarang
+    // tagihan lama dibatalkan, sehingga webhook cancel dari order lama dikenali sebagai stale.
+    if (isMidtransConfigured()) {
+      const cancelRes = await cancelTransaction(currentGatewayOrderId);
+      if (!cancelRes.ok) {
+        try {
+          const mtStatus = await getTransactionStatus(currentGatewayOrderId);
+          const mapped = mtStatus.found
+            ? mapMidtransStatus(mtStatus.transactionStatus, mtStatus.fraudStatus)
+            : null;
+          if (mapped === 'PAID') {
+            const paidRes = await this.#processWebhook(invoice, 'PAID', {
+              gatewayOrderId: currentGatewayOrderId,
+            });
+            return {
+              success: false,
+              conflict: true,
+              alreadyPaid: true,
+              status: 'PAID',
+              noInvoice: invoice,
+              tickets: paidRes.tickets || [],
+              message:
+                'Pembayaran ternyata sudah diterima oleh Midtrans. Mengarahkan ke Struk & E-Tiket.',
+            };
+          }
+        } catch {
+          // Tagihan lama sudah expire/belum ada; tagihan baru tetap dipakai
+        }
+      }
+    }
 
     return {
       success: true,
@@ -606,53 +687,66 @@ export class PaymentController {
    * @returns {Promise<{ tickets: object[], newlyIssued: boolean }>}
    */
   async issueTicketsForInvoice(noInvoice) {
-    if (typeof this.#tiketItemModel.findByInvoice === 'function') {
-      const existingTickets = await this.#tiketItemModel.findByInvoice(noInvoice);
-      if (Array.isArray(existingTickets) && existingTickets.length > 0) {
-        return {
-          tickets: existingTickets.map((t) =>
-            typeof t.toJSON === 'function' ? t.toJSON() : t
-          ),
-          newlyIssued: false,
-        };
-      }
+    const toPlain = (t) => (typeof t.toJSON === 'function' ? t.toJSON() : t);
+    const hasLookup = typeof this.#tiketItemModel.findByInvoice === 'function';
+
+    let existing = [];
+    if (hasLookup) {
+      const found = await this.#tiketItemModel.findByInvoice(noInvoice);
+      if (Array.isArray(found)) existing = found.map(toPlain);
     }
 
     if (typeof this.#detailModel.findByInvoice !== 'function') {
-      return { tickets: [], newlyIssued: false };
+      return { tickets: existing, newlyIssued: false };
     }
 
     const details = await this.#detailModel.findByInvoice(noInvoice);
     if (!Array.isArray(details) || details.length === 0) {
-      return { tickets: [], newlyIssued: false };
+      return { tickets: existing, newlyIssued: false };
     }
 
     const ticketsIssued = [];
+    let duplicateHit = false;
 
     for (const detail of details) {
       const idTiket = detail.id_tiket;
       const idDetail = detail.id_detail;
       const qty = Math.max(0, Number(detail.kuantitas) || 0);
 
-      if (idTiket === null || idTiket === undefined || qty <= 0) {
+      // Hanya baris tiket murni; baris add-on tidak pernah menerbitkan e-tiket
+      if (
+        idTiket === null ||
+        idTiket === undefined ||
+        (detail.id_addon !== null && detail.id_addon !== undefined) ||
+        qty <= 0
+      ) {
         continue;
       }
 
-      for (let i = 0; i < qty; i++) {
-        const kodeTiket = `TKT-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
-        const qrHash = `QRHASH-${crypto
-          .createHash('sha256')
-          .update(`${noInvoice}-${idDetail}-${kodeTiket}-${i}`)
-          .digest('hex')
-          .slice(0, 24)}`;
+      const alreadyForDetail = existing.filter(
+        (t) => Number(t.id_detail) === Number(idDetail)
+      ).length;
 
-        await this.#tiketItemModel.create({
-          kode_tiket: kodeTiket,
-          id_detail: idDetail,
-          qr_code_hash: qrHash,
-          status_kehadiran: 'Belum Hadir',
-          waktu_checkin: null,
-        });
+      // Hanya terbitkan slot yang belum ada: tidak pernah melebihi kuantitas detail
+      for (let slot = alreadyForDetail; slot < qty; slot++) {
+        const { kodeTiket, qrHash } = deriveTicketIdentity(noInvoice, idDetail, slot);
+
+        try {
+          await this.#tiketItemModel.create({
+            kode_tiket: kodeTiket,
+            id_detail: idDetail,
+            qr_code_hash: qrHash,
+            status_kehadiran: 'Belum Hadir',
+            waktu_checkin: null,
+          });
+        } catch (err) {
+          if (isDuplicateEntryError(err)) {
+            // Proses lain (webhook / polling) sudah menerbitkan slot ini
+            duplicateHit = true;
+            continue;
+          }
+          throw err;
+        }
 
         ticketsIssued.push({
           kode_tiket: kodeTiket,
@@ -665,12 +759,19 @@ export class PaymentController {
       }
     }
 
+    if (duplicateHit && hasLookup) {
+      const refreshed = await this.#tiketItemModel.findByInvoice(noInvoice);
+      return {
+        tickets: Array.isArray(refreshed) ? refreshed.map(toPlain) : existing,
+        newlyIssued: ticketsIssued.length > 0,
+      };
+    }
+
     return {
-      tickets: ticketsIssued,
+      tickets: ticketsIssued.length > 0 ? [...existing, ...ticketsIssued] : existing,
       newlyIssued: ticketsIssued.length > 0,
     };
   }
-
   /**
    * Mengembalikan kuota tiket, stok add-on, dan kuota promo saat transaksi kadaluarsa/dibatalkan
    * @param {string} noInvoice
@@ -740,7 +841,7 @@ export class PaymentController {
    * @param {string} [arg2] - status ('PAID' | 'EXPIRED' | 'FAILED' | 'PENDING') jika 2 parameter disertakan
    * @returns {Promise<boolean|object>}
    */
-  async webhookNotification(arg1, arg2) {
+  async webhookNotification(arg1, arg2, options = {}) {
     if (arg2 === undefined) {
       // Menangani kompatibilitas pemanggilan signature awal webhookNotification(status)
       const legacyStatus = String(arg1 || 'PAID').toUpperCase();
@@ -748,6 +849,15 @@ export class PaymentController {
       return true;
     }
 
+    const lockKey = String(arg1 || '').trim();
+    if (!lockKey) {
+      return this.#processWebhook(arg1, arg2, options);
+    }
+    // Serialisasi per invoice: webhook Midtrans & polling sync_gateway tidak berjalan bersamaan
+    return withInvoiceLock(lockKey, () => this.#processWebhook(lockKey, arg2, options));
+  }
+
+  async #processWebhook(arg1, arg2, options = {}) {
     const noInvoice = String(arg1 || '').trim();
     const normalizedStatus = this.normalizeStatus(arg2);
 
@@ -769,6 +879,333 @@ export class PaymentController {
     }
 
     const hasLookup = typeof this.#transactionModel.findByInvoice === 'function';
+    const usesDefaultDbModels =
+      this.#transactionModel instanceof Transaksi &&
+      this.#detailModel instanceof TransaksiDetail &&
+      this.#tiketItemModel instanceof TiketItem &&
+      this.#ticketModel instanceof Tiket &&
+      this.#addonModel instanceof Addon &&
+      this.#promoModel instanceof Promo;
+
+    if (usesDefaultDbModels) {
+      const acidOutcome = await withAcidTransaction(async (conn) => {
+        if (!conn) return null;
+
+        let trxRows;
+        try {
+          [trxRows] = await conn.execute(
+            `SELECT no_invoice, waktu_transaksi, id_pengguna, kode_promo,
+                    nama_pemesan, email_pemesan, no_telp_pemesan,
+                    metode_pembayaran, status_transaksi, total_bayar, nominal_kembalian,
+                    midtrans_transaction_id, midtrans_order_id
+             FROM TRANSAKSI WHERE no_invoice = ? FOR UPDATE`,
+            [noInvoice]
+          );
+        } catch (colErr) {
+          if (colErr.code !== 'ER_BAD_FIELD_ERROR') throw colErr;
+          [trxRows] = await conn.execute(
+            `SELECT no_invoice, waktu_transaksi, id_pengguna, kode_promo,
+                    nama_pemesan, email_pemesan, no_telp_pemesan,
+                    metode_pembayaran, status_transaksi, total_bayar, nominal_kembalian
+             FROM TRANSAKSI WHERE no_invoice = ? FOR UPDATE`,
+            [noInvoice]
+          );
+        }
+
+        if (!trxRows || trxRows.length === 0) {
+          return {
+            response: {
+              success: false,
+              notFound: true,
+              noInvoice,
+              message: `Transaksi dengan nomor invoice "${noInvoice}" tidak ditemukan.`,
+            },
+          };
+        }
+
+        const existingTrx = trxRows[0];
+        const prevStatus = String(existingTrx.status_transaksi || '').toUpperCase();
+        const incomingOrderId = options?.gatewayOrderId
+          ? String(options.gatewayOrderId).trim()
+          : '';
+        const activeOrderId = existingTrx?.midtrans_order_id
+          ? String(existingTrx.midtrans_order_id).trim()
+          : '';
+        const isStaleOrder = Boolean(
+          incomingOrderId && activeOrderId && incomingOrderId !== activeOrderId
+        );
+
+        if (isStaleOrder && normalizedStatus !== 'PAID') {
+          return {
+            response: {
+              success: true,
+              ignored: true,
+              staleOrder: true,
+              status: prevStatus || 'PENDING',
+              noInvoice,
+              restored: false,
+              tickets: [],
+              message: `Notifikasi untuk order lama ${incomingOrderId} diabaikan karena sudah digantikan ${activeOrderId}.`,
+            },
+          };
+        }
+
+        if (normalizedStatus === 'PAID') {
+          if (prevStatus === 'EXPIRED') {
+            return {
+              response: {
+                success: false,
+                conflict: true,
+                status: 'EXPIRED',
+                noInvoice,
+                message: `Transaksi ${noInvoice} sudah berstatus EXPIRED dan tidak dapat ditandai PAID.`,
+              },
+            };
+          }
+
+          if (prevStatus !== 'PAID') {
+            await conn.execute(
+              'UPDATE TRANSAKSI SET status_transaksi = ? WHERE no_invoice = ?',
+              ['PAID', noInvoice]
+            );
+          }
+
+          const [existingRows] = await conn.execute(
+            `SELECT ti.kode_tiket, ti.id_detail, ti.qr_code_hash, ti.status_kehadiran, ti.waktu_checkin
+             FROM TIKET_ITEM ti
+             JOIN TRANSAKSI_DETAIL td ON ti.id_detail = td.id_detail
+             WHERE td.no_invoice = ?
+             ORDER BY ti.kode_tiket ASC`,
+            [noInvoice]
+          );
+          const existingTickets = Array.isArray(existingRows) ? existingRows : [];
+
+          const [detailRows] = await conn.execute(
+            `SELECT id_detail, no_invoice, id_tiket, id_addon, kuantitas, subtotal
+             FROM TRANSAKSI_DETAIL
+             WHERE no_invoice = ?
+             ORDER BY id_detail ASC`,
+            [noInvoice]
+          );
+
+          const newlyCreated = [];
+          let duplicateHit = false;
+
+          for (const detail of detailRows || []) {
+            const idTiket = detail.id_tiket;
+            const idDetail = detail.id_detail;
+            const qty = Math.max(0, Number(detail.kuantitas) || 0);
+            if (
+              idTiket === null ||
+              idTiket === undefined ||
+              (detail.id_addon !== null && detail.id_addon !== undefined) ||
+              qty <= 0
+            ) {
+              continue;
+            }
+
+            const alreadyForDetail = existingTickets.filter(
+              (t) => Number(t.id_detail) === Number(idDetail)
+            ).length;
+
+            for (let slot = alreadyForDetail; slot < qty; slot++) {
+              const { kodeTiket, qrHash } = deriveTicketIdentity(noInvoice, idDetail, slot);
+              try {
+                await conn.execute(
+                  `INSERT INTO TIKET_ITEM (kode_tiket, id_detail, qr_code_hash, status_kehadiran, waktu_checkin)
+                   VALUES (?, ?, ?, ?, ?)`,
+                  [kodeTiket, idDetail, qrHash, 'Belum Hadir', null]
+                );
+                newlyCreated.push({
+                  kode_tiket: kodeTiket,
+                  id_detail: idDetail,
+                  qr_code_hash: qrHash,
+                  status_kehadiran: 'Belum Hadir',
+                  waktu_checkin: null,
+                  tierId: idTiket,
+                });
+              } catch (err) {
+                if (isDuplicateEntryError(err)) {
+                  duplicateHit = true;
+                  continue;
+                }
+                throw err;
+              }
+            }
+          }
+
+          let finalTickets =
+            newlyCreated.length > 0 ? [...existingTickets, ...newlyCreated] : existingTickets;
+          if (duplicateHit) {
+            const [refreshedRows] = await conn.execute(
+              `SELECT ti.kode_tiket, ti.id_detail, ti.qr_code_hash, ti.status_kehadiran, ti.waktu_checkin
+               FROM TIKET_ITEM ti
+               JOIN TRANSAKSI_DETAIL td ON ti.id_detail = td.id_detail
+               WHERE td.no_invoice = ?
+               ORDER BY ti.kode_tiket ASC`,
+              [noInvoice]
+            );
+            finalTickets = Array.isArray(refreshedRows) ? refreshedRows : finalTickets;
+          }
+
+          const newlyIssued = newlyCreated.length > 0;
+          const alreadyProcessed = prevStatus === 'PAID' && !newlyIssued;
+
+          return {
+            postCancelOrderId:
+              prevStatus !== 'PAID' && isStaleOrder && isMidtransConfigured()
+                ? activeOrderId
+                : null,
+            shouldSendEmail: newlyIssued,
+            existingTrx,
+            response: {
+              success: true,
+              status: 'PAID',
+              noInvoice,
+              alreadyProcessed,
+              tickets: finalTickets,
+              message: alreadyProcessed
+                ? `Transaksi ${noInvoice} sudah berstatus PAID.`
+                : `Status transaksi ${noInvoice} berhasil diperbarui menjadi PAID.`,
+            },
+          };
+        }
+
+        if (normalizedStatus === 'EXPIRED') {
+          if (prevStatus === 'PAID') {
+            return {
+              response: {
+                success: false,
+                conflict: true,
+                status: 'PAID',
+                noInvoice,
+                message: `Transaksi ${noInvoice} sudah berstatus PAID dan tidak dapat dibatalkan.`,
+              },
+            };
+          }
+
+          if (prevStatus === 'EXPIRED') {
+            return {
+              response: {
+                success: true,
+                status: 'EXPIRED',
+                noInvoice,
+                alreadyProcessed: true,
+                restored: false,
+                tickets: [],
+                message: `Transaksi ${noInvoice} sudah berstatus EXPIRED.`,
+              },
+            };
+          }
+
+          await conn.execute(
+            'UPDATE TRANSAKSI SET status_transaksi = ? WHERE no_invoice = ?',
+            ['EXPIRED', noInvoice]
+          );
+
+          const [detailRows] = await conn.execute(
+            `SELECT id_detail, id_tiket, id_addon, kuantitas
+             FROM TRANSAKSI_DETAIL
+             WHERE no_invoice = ?
+             ORDER BY id_detail ASC`,
+            [noInvoice]
+          );
+
+          for (const detail of detailRows || []) {
+            const qty = Math.max(0, Number(detail.kuantitas) || 0);
+            if (qty <= 0) continue;
+            if (detail.id_tiket !== null && detail.id_tiket !== undefined) {
+              await conn.execute(
+                'UPDATE TIKET SET sisa_kuota = sisa_kuota + ? WHERE id = ?',
+                [qty, detail.id_tiket]
+              );
+            } else if (detail.id_addon !== null && detail.id_addon !== undefined) {
+              await conn.execute(
+                'UPDATE ADDON SET stok = stok + ? WHERE id = ?',
+                [qty, detail.id_addon]
+              );
+            }
+          }
+
+          if (existingTrx.kode_promo) {
+            await conn.execute(
+              'UPDATE PROMO SET kuota_promo = kuota_promo + 1 WHERE kode_promo = ?',
+              [existingTrx.kode_promo]
+            );
+          }
+
+          return {
+            response: {
+              success: true,
+              status: 'EXPIRED',
+              noInvoice,
+              alreadyProcessed: false,
+              restored: true,
+              tickets: [],
+              message: `Status transaksi ${noInvoice} berhasil diperbarui menjadi EXPIRED dan kuota telah dikembalikan.`,
+            },
+          };
+        }
+
+        // Status PENDING
+        if (prevStatus === 'PAID' || prevStatus === 'EXPIRED') {
+          return {
+            response: {
+              success: true,
+              ignored: true,
+              alreadyProcessed: true,
+              status: prevStatus,
+              noInvoice,
+              tickets: [],
+              message: `Transaksi ${noInvoice} sudah berstatus ${prevStatus}; notifikasi PENDING diabaikan.`,
+            },
+          };
+        }
+
+        await conn.execute(
+          'UPDATE TRANSAKSI SET status_transaksi = ? WHERE no_invoice = ?',
+          ['PENDING', noInvoice]
+        );
+        return {
+          response: {
+            success: true,
+            status: 'PENDING',
+            noInvoice,
+            tickets: [],
+            message: `Status transaksi ${noInvoice} berhasil diperbarui menjadi PENDING.`,
+          },
+        };
+      });
+
+      if (acidOutcome !== null) {
+        if (acidOutcome.postCancelOrderId) {
+          try {
+            await cancelTransaction(acidOutcome.postCancelOrderId);
+          } catch {
+            // Best-effort
+          }
+        }
+
+        if (
+          acidOutcome.shouldSendEmail &&
+          isSmtpConfigured() &&
+          acidOutcome.existingTrx &&
+          isDeliverableCustomerEmail(acidOutcome.existingTrx.email_pemesan)
+        ) {
+          const emailResult = await this.#sendEticketEmailSafely(
+            noInvoice,
+            acidOutcome.existingTrx,
+            acidOutcome.response.tickets || []
+          );
+          if (emailResult) {
+            acidOutcome.response.emailSent = Boolean(emailResult.sent);
+          }
+        }
+
+        return acidOutcome.response;
+      }
+    }
+
     const existingTrx = hasLookup
       ? await this.#transactionModel.findByInvoice(noInvoice)
       : null;
@@ -786,6 +1223,31 @@ export class PaymentController {
       ? String(existingTrx.status_transaksi || '').toUpperCase()
       : null;
 
+    // order_id dari webhook yang sudah digantikan midtrans_order_id aktif (misal setelah
+    // ubah metode bayar INV-... -> INV-...-M2) diabaikan secara idempoten.
+    const incomingOrderId = options?.gatewayOrderId
+      ? String(options.gatewayOrderId).trim()
+      : '';
+    const activeOrderId = existingTrx?.midtrans_order_id
+      ? String(existingTrx.midtrans_order_id).trim()
+      : '';
+    const isStaleOrder = Boolean(
+      incomingOrderId && activeOrderId && incomingOrderId !== activeOrderId
+    );
+
+    if (isStaleOrder && normalizedStatus !== 'PAID') {
+      return {
+        success: true,
+        ignored: true,
+        staleOrder: true,
+        status: prevStatus || 'PENDING',
+        noInvoice,
+        restored: false,
+        tickets: [],
+        message: `Notifikasi untuk order lama ${incomingOrderId} diabaikan karena sudah digantikan ${activeOrderId}.`,
+      };
+    }
+
     if (normalizedStatus === 'PAID') {
       if (prevStatus === 'EXPIRED') {
         return {
@@ -799,6 +1261,15 @@ export class PaymentController {
 
       if (prevStatus !== 'PAID') {
         await this.#transactionModel.updateStatus(noInvoice, 'PAID');
+
+        // Pembeli melunasi order lama yang sudah digantikan: batalkan tagihan aktif pengganti
+        if (isStaleOrder && isMidtransConfigured()) {
+          try {
+            await cancelTransaction(activeOrderId);
+          } catch {
+            // Best-effort; tagihan pengganti akan kedaluwarsa sendiri
+          }
+        }
       }
 
       const { tickets, newlyIssued } = await this.issueTicketsForInvoice(noInvoice);
@@ -806,63 +1277,12 @@ export class PaymentController {
 
       let emailResult = null;
       if (
-        !alreadyProcessed &&
+        newlyIssued &&
         isSmtpConfigured() &&
         existingTrx &&
         isDeliverableCustomerEmail(existingTrx.email_pemesan)
       ) {
-        let eventInfo = null;
-        let enrichedTickets = tickets;
-        try {
-          const [evRows] = await pool.execute(
-            `SELECT e.id, e.nama_acara, e.tanggal_acara, e.jam_mulai, e.lokasi
-             FROM TRANSAKSI_DETAIL td
-             LEFT JOIN TIKET tk ON td.id_tiket = tk.id
-             LEFT JOIN ADDON ad ON td.id_addon = ad.id
-             JOIN EVENT_CONFIG e ON e.id = COALESCE(tk.event_id, ad.event_id)
-             WHERE td.no_invoice = ?
-             LIMIT 1`,
-            [noInvoice]
-          );
-          if (evRows && evRows.length > 0) {
-            eventInfo = {
-              id: Number(evRows[0].id),
-              namaAcara: evRows[0].nama_acara,
-              tanggalAcara: evRows[0].tanggal_acara,
-              jamMulai: evRows[0].jam_mulai,
-              lokasi: evRows[0].lokasi,
-            };
-          }
-          if (tickets.length > 0) {
-            const [tierRows] = await pool.execute(
-              `SELECT ti.kode_tiket, tk.tier AS tier_name
-               FROM TIKET_ITEM ti
-               JOIN TRANSAKSI_DETAIL td ON ti.id_detail = td.id_detail
-               LEFT JOIN TIKET tk ON td.id_tiket = tk.id
-               WHERE td.no_invoice = ?`,
-              [noInvoice]
-            );
-            const tierMap = new Map(
-              (tierRows || []).map((r) => [r.kode_tiket, r.tier_name])
-            );
-            enrichedTickets = tickets.map((t) => ({
-              ...t,
-              tierName: t.tierName || tierMap.get(t.kode_tiket) || 'Tiket Acara',
-            }));
-          }
-        } catch {
-          // Tetap kirim email meski metadata acara/tier tidak tersedia
-        }
-
-        emailResult = await sendOrderETicketEmail({
-          noInvoice,
-          toEmail: existingTrx.email_pemesan,
-          customerName: existingTrx.nama_pemesan || 'Penonton Stand-Up',
-          eventInfo,
-          totalBayar: existingTrx.total_bayar || 0,
-          paymentMethod: existingTrx.metode_pembayaran || 'QRIS',
-          tickets: enrichedTickets,
-        });
+        emailResult = await this.#sendEticketEmailSafely(noInvoice, existingTrx, tickets);
       }
 
       return {
@@ -920,12 +1340,15 @@ export class PaymentController {
 
     // Status PENDING
     if (prevStatus === 'PAID' || prevStatus === 'EXPIRED') {
+      // Notifikasi pending terlambat: balas sukses agar gateway tidak mengulang (bukan 409)
       return {
-        success: false,
-        conflict: true,
+        success: true,
+        ignored: true,
+        alreadyProcessed: true,
         status: prevStatus,
         noInvoice,
-        message: `Transaksi ${noInvoice} sudah berstatus ${prevStatus} dan tidak dapat dikembalikan ke PENDING.`,
+        tickets: [],
+        message: `Transaksi ${noInvoice} sudah berstatus ${prevStatus}; notifikasi PENDING diabaikan.`,
       };
     }
 
@@ -937,6 +1360,61 @@ export class PaymentController {
       tickets: [],
       message: `Status transaksi ${noInvoice} berhasil diperbarui menjadi PENDING.`,
     };
+  }
+
+  async #sendEticketEmailSafely(noInvoice, existingTrx, tickets) {
+    let eventInfo = null;
+    let enrichedTickets = tickets;
+    try {
+      const [evRows] = await pool.execute(
+        `SELECT e.id, e.nama_acara, e.tanggal_acara, e.jam_mulai, e.lokasi
+         FROM TRANSAKSI_DETAIL td
+         LEFT JOIN TIKET tk ON td.id_tiket = tk.id
+         LEFT JOIN ADDON ad ON td.id_addon = ad.id
+         JOIN EVENT_CONFIG e ON e.id = COALESCE(tk.event_id, ad.event_id)
+         WHERE td.no_invoice = ?
+         LIMIT 1`,
+        [noInvoice]
+      );
+      if (evRows && evRows.length > 0) {
+        eventInfo = {
+          id: Number(evRows[0].id),
+          namaAcara: evRows[0].nama_acara,
+          tanggalAcara: evRows[0].tanggal_acara,
+          jamMulai: evRows[0].jam_mulai,
+          lokasi: evRows[0].lokasi,
+        };
+      }
+      if (tickets.length > 0) {
+        const [tierRows] = await pool.execute(
+          `SELECT ti.kode_tiket, tk.tier AS tier_name
+           FROM TIKET_ITEM ti
+           JOIN TRANSAKSI_DETAIL td ON ti.id_detail = td.id_detail
+           LEFT JOIN TIKET tk ON td.id_tiket = tk.id
+           WHERE td.no_invoice = ?`,
+          [noInvoice]
+        );
+        const tierMap = new Map(
+          (tierRows || []).map((r) => [r.kode_tiket, r.tier_name])
+        );
+        enrichedTickets = tickets.map((t) => ({
+          ...t,
+          tierName: t.tierName || tierMap.get(t.kode_tiket) || 'Tiket Acara',
+        }));
+      }
+    } catch {
+      // Tetap kirim email meski metadata acara/tier tidak tersedia
+    }
+
+    return sendOrderETicketEmail({
+      noInvoice,
+      toEmail: existingTrx.email_pemesan,
+      customerName: existingTrx.nama_pemesan || 'Penonton Stand-Up',
+      eventInfo,
+      totalBayar: existingTrx.total_bayar || 0,
+      paymentMethod: existingTrx.metode_pembayaran || 'QRIS',
+      tickets: enrichedTickets,
+    });
   }
 }
 

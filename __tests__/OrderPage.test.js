@@ -126,7 +126,7 @@ describe('OrderPage Component - Pemesanan Mandiri Online', () => {
     expect(screen.getAllByText(/Available/i).length).toBe(2);
   });
 
-  it('harus mengoperasikan stepper kuantitas tiket dan membatasi maksimal 4 tiket per tier', async () => {
+  it('harus mengoperasikan stepper kuantitas tiket dan membatasi maksimal 4 tiket total per transaksi lintas kategori', async () => {
     render(<OrderPage />);
 
     await waitFor(() => {
@@ -136,21 +136,36 @@ describe('OrderPage Component - Pemesanan Mandiri Online', () => {
     const continueBtn = screen.getByRole('button', { name: /^Next$/i });
     expect(continueBtn).toBeDisabled();
 
+    // Pilih 2 Regular + 2 VIP = 4 tiket total -> tombol + kedua kategori harus disabled
     const selectButtons = screen.getAllByRole('button', { name: /\+ Pilih/i });
-    fireEvent.click(selectButtons[0]);
-
+    fireEvent.click(selectButtons[0]); // Regular = 1
     const incRegularBtn = screen.getByRole('button', { name: /Tambah 1 Regular/i });
-    const decRegularBtn = screen.getByRole('button', { name: /Kurangi 1 Regular/i });
+    fireEvent.click(incRegularBtn); // Regular = 2
 
-    fireEvent.click(incRegularBtn);
-    fireEvent.click(incRegularBtn);
-    fireEvent.click(incRegularBtn);
+    fireEvent.click(screen.getByRole('button', { name: /\+ Pilih/i })); // VIP = 1
+    const incVipBtn = screen.getByRole('button', { name: /Tambah 1 VIP/i });
+    fireEvent.click(incVipBtn); // VIP = 2 (total = 4)
+
     expect(incRegularBtn).toBeDisabled();
+    expect(incVipBtn).toBeDisabled();
+    expect(screen.getByText(/Batas 4 tiket per transaksi tercapai/i)).toBeInTheDocument();
+    expect(screen.getByText(/450\.000/)).toBeInTheDocument();
 
+    // Kurangi 2 VIP, lalu tambah Regular sampai 4 -> tombol + Pilih pada VIP harus disabled
+    const decVipBtn = screen.getByRole('button', { name: /Kurangi 1 VIP/i });
+    fireEvent.click(decVipBtn);
+    fireEvent.click(decVipBtn);
+
+    fireEvent.click(incRegularBtn); // Regular = 3
+    fireEvent.click(incRegularBtn); // Regular = 4
+    expect(incRegularBtn).toBeDisabled();
+    expect(screen.getByRole('button', { name: /\+ Pilih/i })).toBeDisabled();
     expect(screen.getByText(/300\.000/)).toBeInTheDocument();
 
+    const decRegularBtn = screen.getByRole('button', { name: /Kurangi 1 Regular/i });
     fireEvent.click(decRegularBtn);
     expect(screen.getByText(/225\.000/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /\+ Pilih/i })).not.toBeDisabled();
   });
 
   it('harus menyimpan acara & tiket ke sessionStorage, mendukung ganti acara, dan menandai tiket Rp 0/kuota 0 sebagai Belum Tersedia', async () => {

@@ -446,4 +446,29 @@ describe('PosPage Component - Kasir PoS Multi-Acara, Cetak Multi-Halaman & QRIS'
       ).toBeInTheDocument();
     });
   });
+
+  it('membatasi maksimal 4 tiket total lintas kategori dalam 1 transaksi namun add-on tetap bebas ditambah', async () => {
+    mockPosFetch();
+    render(<PosPage />);
+    await selectPosEvent('1');
+    await waitFor(() => expect(screen.getByText('Tiket Regular')).toBeInTheDocument());
+
+    const catalog = screen.getByRole('region', { name: /Katalog Produk/i });
+
+    // Tambah 2 Tiket Regular + 2 Tiket VIP = 4 tiket total
+    fireEvent.click(within(catalog).getAllByRole('button', { name: /Add/i })[0]); // Regular (1)
+    fireEvent.click(within(catalog).getByRole('button', { name: /Tambah 1 Tiket Regular/i })); // Regular (2)
+    fireEvent.click(within(catalog).getAllByRole('button', { name: /Add/i })[0]); // VIP (1)
+    fireEvent.click(within(catalog).getByRole('button', { name: /Tambah 1 Tiket VIP/i })); // VIP (2)
+
+    expect(screen.getByText(/Tiket: 4\/4 per transaksi/i)).toBeInTheDocument();
+    expect(within(catalog).getByRole('button', { name: /Tambah 1 Tiket Regular/i })).toBeDisabled();
+    expect(within(catalog).getByRole('button', { name: /Tambah 1 Tiket VIP/i })).toBeDisabled();
+
+    // Add-on (Paket Snack) tetap boleh ditambah meski kuota 4 tiket sudah penuh
+    const addAddonBtn = within(catalog).getAllByRole('button', { name: /Add/i })[0];
+    expect(addAddonBtn).not.toBeDisabled();
+    fireEvent.click(addAddonBtn);
+    expect(screen.getByText('5 item terpilih')).toBeInTheDocument();
+  });
 });

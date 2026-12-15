@@ -17,7 +17,7 @@ import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import Link from 'next/link';
 import QrCodeSvg from '@/components/QrCodeSvg';
 import PosPrintDocument from '@/components/PosPrintDocument';
-import { MAX_TICKETS_PER_TIER } from '@/lib/orderLimits';
+import { MAX_TICKETS_PER_TRANSACTION } from '@/lib/orderLimits';
 
 const POS_EVENT_STORAGE_KEY = 'impal_pos_event';
 const QRIS_TIMEOUT_SECONDS = 15 * 60;
@@ -438,6 +438,13 @@ export default function PosPage() {
     [cart]
   );
 
+  // Batas 4 tiket per transaksi dihitung lintas kategori; add-on tidak dihitung
+  const totalTicketsInCart = useMemo(
+    () => cart.filter((i) => i.type === 'ticket').reduce((sum, i) => sum + i.qty, 0),
+    [cart]
+  );
+  const ticketLimitReached = totalTicketsInCart >= MAX_TICKETS_PER_TRANSACTION;
+
   const subtotal = useMemo(
     () => cart.reduce((sum, item) => sum + item.price * item.qty, 0),
     [cart]
@@ -478,10 +485,13 @@ export default function PosPage() {
 
   const handleAddToCart = (catalogItem) => {
     if (eventLocked || catalogItem.isUnconfigured || catalogItem.stock <= 0) return;
-    const maxAllowed =
-      catalogItem.type === 'ticket'
-        ? Math.min(MAX_TICKETS_PER_TIER, catalogItem.stock)
-        : catalogItem.stock;
+    const maxAllowed = catalogItem.stock;
+    if (catalogItem.type === 'ticket' && ticketLimitReached) {
+      setPaymentNotice(
+        `Maksimal ${MAX_TICKETS_PER_TRANSACTION} tiket per transaksi (semua kategori digabung).`
+      );
+      return;
+    }
     setPaymentNotice('');
     setCart((prev) => {
       const existing = prev.find(
@@ -511,6 +521,12 @@ export default function PosPage() {
   };
 
   const handleUpdateQty = (item, delta) => {
+    if (delta > 0 && item.type === 'ticket' && ticketLimitReached) {
+      setPaymentNotice(
+        `Maksimal ${MAX_TICKETS_PER_TRANSACTION} tiket per transaksi (semua kategori digabung).`
+      );
+      return;
+    }
     setCart((prev) =>
       prev
         .map((i) => {
@@ -1071,7 +1087,7 @@ export default function PosPage() {
                           {!isDisabledItem && (
                             <p className="text-[11px] text-[#52525c]">
                               Sisa: {item.stock}
-                              {isTicket ? ` · Maks. ${MAX_TICKETS_PER_TIER}/transaksi` : ''}
+                              {isTicket ? ` · Maks. ${MAX_TICKETS_PER_TRANSACTION} tiket/transaksi` : ''}
                             </p>
                           )}
                         </div>
@@ -1106,10 +1122,7 @@ export default function PosPage() {
                               <button
                                 type="button"
                                 disabled={
-                                  inCartQty >=
-                                  (isTicket
-                                    ? Math.min(MAX_TICKETS_PER_TIER, item.stock)
-                                    : item.stock)
+                                  inCartQty >= item.stock || (isTicket && ticketLimitReached)
                                 }
                                 onClick={() => handleUpdateQty(item, 1)}
                                 aria-label={`Tambah 1 ${item.name}`}
@@ -1127,7 +1140,8 @@ export default function PosPage() {
                             <button
                               type="button"
                               onClick={() => handleAddToCart(item)}
-                              className="min-h-[40px] px-3 py-1.5 bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] rounded-[8px] inline-flex items-center gap-1 text-sm font-medium text-[#18181b] cursor-pointer"
+                              disabled={isTicket && ticketLimitReached}
+                              className="min-h-[40px] px-3 py-1.5 bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] rounded-[8px] inline-flex items-center gap-1 text-sm font-medium text-[#18181b] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                             >
                               <img
                                 src="/figma/cdc39.svg"
@@ -1159,6 +1173,9 @@ export default function PosPage() {
                     </h2>
                     <p className="text-sm text-[#52525c] mt-0.5">
                       {totalItemsInCart} item terpilih
+                    </p>
+                    <p className="text-xs text-[#52525c] mt-0.5">
+                      Tiket: {totalTicketsInCart}/{MAX_TICKETS_PER_TRANSACTION} per transaksi
                     </p>
                   </div>
                   {cart.length > 0 && (
@@ -1215,7 +1232,10 @@ export default function PosPage() {
                             </span>
                             <button
                               type="button"
-                              disabled={item.qty >= item.maxStock}
+                              disabled={
+                                item.qty >= item.maxStock ||
+                                (item.type === 'ticket' && ticketLimitReached)
+                              }
                               onClick={() => handleUpdateQty(item, 1)}
                               aria-label={`Tambah 1 ${item.name}`}
                               className="size-8 flex items-center justify-center hover:bg-[#e4e4e7] disabled:opacity-40 cursor-pointer"

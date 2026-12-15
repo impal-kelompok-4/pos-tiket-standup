@@ -17,7 +17,11 @@ import { Promo } from '@/models/Promo';
 import { TransaksiDetail } from '@/models/TransaksiDetail';
 import { TiketItem } from '@/models/TiketItem';
 import { withAcidTransaction } from '@/lib/dbTransaction';
-import { MAX_TICKETS_PER_TIER, validateTicketTierLimits } from '@/lib/orderLimits';
+import {
+  MAX_TICKETS_PER_TRANSACTION,
+  TICKET_LIMIT_MESSAGE,
+  validateTicketLimits,
+} from '@/lib/orderLimits';
 
 export class TransactionController {
   #transactionModel;
@@ -120,7 +124,7 @@ export class TransactionController {
   // --- BUSINESS LOGIC METHODS ---
 
   /**
-   * Menambahkan item tiket ke dalam daftar transaksi kasir (maksimal 4 tiket per kategori)
+   * Menambahkan item tiket ke dalam daftar transaksi kasir (maksimal 4 tiket per transaksi lintas kategori)
    * @param {number} ticketId
    * @param {number} [qty=1]
    * @returns {Promise<boolean>}
@@ -135,7 +139,10 @@ export class TransactionController {
       (item) => item.type === 'ticket' && Number(item.id) === Number(ticketId)
     );
     const nextQty = (existing ? existing.qty : 0) + quantity;
-    if (nextQty > MAX_TICKETS_PER_TIER) {
+    const totalTicketsInCart = this.#items
+      .filter((item) => item.type === 'ticket')
+      .reduce((sum, item) => sum + Number(item.qty), 0);
+    if (totalTicketsInCart + quantity > MAX_TICKETS_PER_TRANSACTION) {
       return false;
     }
 
@@ -288,6 +295,13 @@ export class TransactionController {
       return {
         success: false,
         message: 'Keranjang transaksi kosong',
+      };
+    }
+
+    if (!validateTicketLimits(this.#items).valid) {
+      return {
+        success: false,
+        message: TICKET_LIMIT_MESSAGE,
       };
     }
 
@@ -598,7 +612,7 @@ export class TransactionController {
       `TRX-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
 
     const items = orderData.items || [];
-    const limitCheck = validateTicketTierLimits(items);
+    const limitCheck = validateTicketLimits(items);
     if (!limitCheck.valid) {
       return {
         success: false,

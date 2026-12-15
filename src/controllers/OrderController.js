@@ -15,7 +15,11 @@ import { Transaksi } from '@/models/Transaksi';
 import { TransaksiDetail } from '@/models/TransaksiDetail';
 import { Promo } from '@/models/Promo';
 import { withAcidTransaction } from '@/lib/dbTransaction';
-import { MAX_TICKETS_PER_TIER } from '@/lib/orderLimits';
+import {
+  MAX_TICKETS_PER_TRANSACTION,
+  TICKET_LIMIT_MESSAGE,
+  validateTicketLimits,
+} from '@/lib/orderLimits';
 
 export class OrderController {
   #ticketModel;
@@ -102,7 +106,7 @@ export class OrderController {
   // --- BUSINESS LOGIC METHODS ---
 
   /**
-   * Menambahkan tiket pilihan ke keranjang dengan validasi kuota sisa & batas maksimal 4 tiket/kategori
+   * Menambahkan tiket pilihan ke keranjang dengan validasi kuota sisa & batas maksimal 4 tiket/transaksi (lintas kategori)
    * @param {number} ticketId
    * @param {number} [qty=1]
    * @returns {Promise<boolean>}
@@ -117,7 +121,11 @@ export class OrderController {
       (item) => Number(item.id) === Number(ticketId)
     );
     const nextQty = (existing ? existing.qty : 0) + quantity;
-    if (nextQty > MAX_TICKETS_PER_TIER) {
+    const totalInCart = this.#cart.tickets.reduce(
+      (sum, item) => sum + Number(item.qty),
+      0
+    );
+    if (totalInCart + quantity > MAX_TICKETS_PER_TRANSACTION) {
       return false;
     }
 
@@ -249,14 +257,12 @@ export class OrderController {
       };
     }
 
-    // Validasi batas maksimal 4 tiket per kategori (SKPL 2.4 & 5.4)
-    for (const ticket of this.#cart.tickets) {
-      if (Number(ticket.qty) > MAX_TICKETS_PER_TIER) {
-        return {
-          success: false,
-          message: `Maksimal pembelian adalah ${MAX_TICKETS_PER_TIER} tiket per kategori dalam satu transaksi.`,
-        };
-      }
+    // Validasi batas maksimal 4 tiket per transaksi lintas kategori (SKPL 2.4 & 5.4)
+    if (!validateTicketLimits(this.#cart.tickets).valid) {
+      return {
+        success: false,
+        message: TICKET_LIMIT_MESSAGE,
+      };
     }
 
     const usesDefaultDbModels =

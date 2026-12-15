@@ -163,7 +163,10 @@ export async function POST(request) {
     }
 
     const controller = new PaymentController();
-    const result = await controller.webhookNotification(resolvedInvoice, effectiveStatus);
+    const incomingGatewayOrderId = body.order_id ? String(body.order_id).trim() : '';
+    const result = await controller.webhookNotification(resolvedInvoice, effectiveStatus, {
+      gatewayOrderId: incomingGatewayOrderId,
+    });
 
     if (!result.success) {
       const httpStatus = result.invalidStatus

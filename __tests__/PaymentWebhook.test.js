@@ -347,5 +347,143 @@ describe('Payment Webhook & Penerbitan E-Tiket Online (KF-05, KF-06)', () => {
       expect(jsonTrxGet.data.tickets).toHaveLength(1);
       expect(jsonTrxGet.data.tickets[0].qr_code_hash).toBe('QRHASH-WEB-001');
     });
+
+    it('Bug #1 Regression: panggilan konkuren PAID (webhook + sync_gateway) untuk 1 tiket + 1 add-on hanya menerbitkan 1 TIKET_ITEM', async () => {
+      const storedTickets = [];
+      let status = 'PENDING';
+      const mockTrx = {
+        findByInvoice: jest.fn(async () =>
+          new Transaksi('INV-RACE-001', new Date(), null, null, 'Dimas', 'dimas@mail.com', '0812', 'QRIS', status, 92000, 0)
+        ),
+        updateStatus: jest.fn(async (_inv, next) => {
+          status = next;
+          return true;
+        }),
+      };
+      const mockDetail = {
+        findByInvoice: jest.fn(async () => [
+          new TransaksiDetail(61, 'INV-RACE-001', 1, null, 1, 75000),
+          new TransaksiDetail(62, 'INV-RACE-001', null, 1, 1, 15000),
+        ]),
+      };
+      const mockTiketItem = {
+        findByInvoice: jest.fn(async () => [...storedTickets]),
+        create: jest.fn(async (data) => {
+          await new Promise((r) => setTimeout(r, 15));
+          const item = new TiketItem(data.kode_tiket, data.id_detail, data.qr_code_hash, data.status_kehadiran, data.waktu_checkin);
+          storedTickets.push(item);
+          return item;
+        }),
+      };
+
+      const ctrlA = new PaymentController(mockTrx, mockDetail, mockTiketItem);
+      const ctrlB = new PaymentController(mockTrx, mockDetail, mockTiketItem);
+
+      const [resA, resB] = await Promise.all([
+        ctrlA.webhookNotification('INV-RACE-001', 'settlement'),
+        ctrlB.webhookNotification('INV-RACE-001', 'PAID'),
+      ]);
+
+      expect(resA.success).toBe(true);
+      expect(resB.success).toBe(true);
+      expect(mockTiketItem.create).toHaveBeenCalledTimes(1);
+      expect(storedTickets).toHaveLength(1);
+      expect(resA.tickets).toHaveLength(1);
+      expect(resB.tickets).toHaveLength(1);
+      expect(resA.tickets[0].kode_tiket).toBe(resB.tickets[0].kode_tiket);
+    });
+
+    it('Bug #1 Regression: ER_DUP_ENTRY lintas instance serverless ditangani idempoten tanpa duplikasi tiket', async () => {
+      const existing = new TiketItem('TKT-ALREADY1', 71, 'QRHASH-ALREADY1', 'Belum Hadir', null);
+      const mockTrx = {
+        findByInvoice: jest.fn().mockResolvedValue(
+          new Transaksi('INV-DUP-001', new Date(), null, null, 'Dimas', 'dimas@mail.com', '0812', 'QRIS', 'PENDING', 77000, 0)
+        ),
+        updateStatus: jest.fn().mockResolvedValue(true),
+      };
+      const mockDetail = {
+        findByInvoice: jest.fn().mockResolvedValue([
+          new TransaksiDetail(71, 'INV-DUP-001', 1, null, 1, 75000),
+        ]),
+      };
+      const mockTiketItem = {
+        findByInvoice: jest
+          .fn()
+          .mockResolvedValueOnce([])
+          .mockResolvedValueOnce([existing]),
+        create: jest.fn().mockRejectedValueOnce(
+          Object.assign(new Error('Duplicate entry'), { code: 'ER_DUP_ENTRY', errno: 1062 })
+        ),
+      };
+
+      const ctrl = new PaymentController(mockTrx, mockDetail, mockTiketItem);
+      const res = await ctrl.webhookNotification('INV-DUP-001', 'PAID');
+      expect(res.success).toBe(true);
+      expect(res.tickets).toHaveLength(1);
+      expect(res.tickets[0].kode_tiket).toBe('TKT-ALREADY1');
+    });
+
+    it('Bug #2 Regression: webhook cancel dari order_id lama diabaikan 200 OK dan webhook pending -M2 sukses 200 OK (bukan 409 Conflict)', async () => {
+      const activeTrxRow = {
+        no_invoice: 'INV-1797312387779-453',
+        waktu_transaksi: '2026-12-15 12:00:00',
+        id_pengguna: null,
+        kode_promo: null,
+        nama_pemesan: 'Dimas',
+        email_pemesan: 'dimas@mail.com',
+        no_telp_pemesan: '08123456789',
+        metode_pembayaran: 'VA',
+        status_transaksi: 'PENDING',
+        total_bayar: 102000,
+        nominal_kembalian: 0,
+        midtrans_order_id: 'INV-1797312387779-453-M2',
+      };
+
+      // 1. Webhook cancel datang dari order lama (tanpa -M2)
+      pool.execute.mockResolvedValueOnce([[activeTrxRow]]);
+      const staleCancelReq = new Request('http://localhost/api/payments/webhook', {
+        method: 'POST',
+        body: JSON.stringify({
+          order_id: 'INV-1797312387779-453',
+          transaction_status: 'cancel',
+          status_code: '200',
+          gross_amount: '102000.00',
+        }),
+      });
+      const resCancel = await postPaymentWebhook(staleCancelReq);
+      const jsonCancel = await resCancel.json();
+
+      expect(resCancel.status).toBe(200);
+      expect(jsonCancel.success).toBe(true);
+      expect(jsonCancel.data.ignored).toBe(true);
+      expect(jsonCancel.data.staleOrder).toBe(true);
+      expect(jsonCancel.data.status).toBe('PENDING');
+      expect(jsonCancel.data.restored).toBe(false);
+      // Pastikan hanya 1 query SELECT, tidak ada UPDATE EXPIRED maupun restore kuota
+      expect(pool.execute).toHaveBeenCalledTimes(1);
+
+      // 2. Webhook pending datang untuk order pengganti (-M2) -> 200 OK, bukan 409 Conflict
+      pool.execute
+        .mockResolvedValueOnce([[activeTrxRow]]) // findByMidtransOrderId
+        .mockResolvedValueOnce([[activeTrxRow]]) // findByInvoice
+        .mockResolvedValueOnce([{ affectedRows: 1 }]); // updateStatus PENDING
+
+      const pendingM2Req = new Request('http://localhost/api/payments/webhook', {
+        method: 'POST',
+        body: JSON.stringify({
+          order_id: 'INV-1797312387779-453-M2',
+          transaction_status: 'pending',
+          payment_type: 'bank_transfer',
+          status_code: '201',
+          gross_amount: '102000.00',
+        }),
+      });
+      const resPending = await postPaymentWebhook(pendingM2Req);
+      const jsonPending = await resPending.json();
+
+      expect(resPending.status).toBe(200);
+      expect(jsonPending.success).toBe(true);
+      expect(jsonPending.data.status).toBe('PENDING');
+    });
   });
 });

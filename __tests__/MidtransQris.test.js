@@ -609,9 +609,27 @@ describe('Integrasi Midtrans Core API QRIS Dinamis (Sandbox)', () => {
     });
 
     it('POST /api/payments/change-method membatalkan tagihan lama di Midtrans dan membuat tagihan VA baru pada invoice yang sama (-M2) tanpa mengurangi kuota', async () => {
-      global.fetch = jest
-        .fn()
-        .mockResolvedValueOnce({
+      const callOrder = [];
+      global.fetch = jest.fn(async (url) => {
+        const u = String(url);
+        if (u.endsWith('/v2/charge')) {
+          callOrder.push('charge');
+          return {
+            ok: true,
+            status: 201,
+            json: async () => ({
+              status_code: '201',
+              transaction_id: 'tx-va-m2',
+              order_id: 'INV-CHG-1-M2',
+              gross_amount: '77000.00',
+              transaction_status: 'pending',
+              expiry_time: '2026-12-11 09:45:00',
+              va_numbers: [{ bank: 'bni', va_number: '9880011223344' }],
+            }),
+          };
+        }
+        callOrder.push('cancel');
+        return {
           ok: true,
           status: 200,
           json: async () => ({
@@ -619,20 +637,8 @@ describe('Integrasi Midtrans Core API QRIS Dinamis (Sandbox)', () => {
             order_id: 'INV-CHG-1',
             transaction_status: 'cancel',
           }),
-        })
-        .mockResolvedValueOnce({
-          ok: true,
-          status: 201,
-          json: async () => ({
-            status_code: '201',
-            transaction_id: 'tx-va-m2',
-            order_id: 'INV-CHG-1-M2',
-            gross_amount: '77000.00',
-            transaction_status: 'pending',
-            expiry_time: '2026-12-11 09:45:00',
-            va_numbers: [{ bank: 'bni', va_number: '9880011223344' }],
-          }),
-        });
+        };
+      });
 
       pool.execute
         .mockResolvedValueOnce([
@@ -672,9 +678,68 @@ describe('Integrasi Midtrans Core API QRIS Dinamis (Sandbox)', () => {
       expect(json.data.payment.gatewayOrderId).toBe('INV-CHG-1-M2');
       expect(json.data.payment.vaNumber).toBe('9880011223344');
       expect(json.data.payment.vaBank).toBe('bni');
+      // Tagihan baru (-M2) dibuat & disimpan lebih dulu, baru tagihan lama dibatalkan
+      expect(callOrder).toEqual(['charge', 'cancel']);
       // Pastikan tidak ada query pengurangan kuota TIKET/ADDON
       const executedSqls = pool.execute.mock.calls.map(([sql]) => String(sql));
       expect(executedSqls.some((s) => s.includes('UPDATE TIKET'))).toBe(false);
+    });
+
+    it('syncStatusWithMidtrans mengabaikan status cancel dari order_id lama jika midtrans_order_id di DB sudah berubah ke -M2', async () => {
+      global.fetch = jest.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status_code: '200',
+          order_id: 'INV-SYNC-CHG',
+          transaction_status: 'cancel',
+        }),
+      });
+
+      const oldTrx = new Transaksi(
+        'INV-SYNC-CHG',
+        new Date(),
+        null,
+        null,
+        'Budi',
+        'budi@mail.com',
+        '0812',
+        'QRIS',
+        'PENDING',
+        102000,
+        0,
+        { midtrans_order_id: 'INV-SYNC-CHG' }
+      );
+      const switchedTrx = new Transaksi(
+        'INV-SYNC-CHG',
+        new Date(),
+        null,
+        null,
+        'Budi',
+        'budi@mail.com',
+        '0812',
+        'VA',
+        'PENDING',
+        102000,
+        0,
+        { midtrans_order_id: 'INV-SYNC-CHG-M2' }
+      );
+
+      const mockTrx = {
+        findByInvoice: jest
+          .fn()
+          .mockResolvedValueOnce(oldTrx) // dibaca saat sync dimulai
+          .mockResolvedValueOnce(switchedTrx), // saat webhookNotification jalan, DB sudah -M2
+        updateStatus: jest.fn().mockResolvedValue(true),
+      };
+
+      const ctrl = new PaymentController(mockTrx);
+      const res = await ctrl.syncStatusWithMidtrans('INV-SYNC-CHG');
+
+      expect(res.synced).toBe(true);
+      expect(res.status).toBe('PENDING');
+      expect(res.webhookResult.ignored).toBe(true);
+      expect(mockTrx.updateStatus).not.toHaveBeenCalled();
     });
   });
 });
