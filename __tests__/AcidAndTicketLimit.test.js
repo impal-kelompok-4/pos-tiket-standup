@@ -11,8 +11,14 @@
 
 import pool from '@/config/db';
 import { withAcidTransaction } from '@/lib/dbTransaction';
-import { MAX_TICKETS_PER_TIER, validateTicketTierLimits } from '@/lib/orderLimits';
+import {
+  MAX_TICKETS_PER_TIER,
+  MAX_TICKETS_PER_TRANSACTION,
+  validateTicketLimits,
+  validateTicketTierLimits,
+} from '@/lib/orderLimits';
 import { OrderController } from '@/controllers/OrderController';
+import { PaymentController } from '@/controllers/PaymentController';
 import { TransactionController } from '@/controllers/TransactionController';
 import { POST as postCheckout } from '@/app/api/checkout/route';
 import { POST as postTransactions } from '@/app/api/transactions/route';
@@ -186,31 +192,116 @@ describe('Transaksi ACID MySQL (KNF-02) & Batas Maksimal 4 Tiket (SKPL 2.4)', ()
       expect(conn.commit).toHaveBeenCalledTimes(1);
       expect(conn.release).toHaveBeenCalledTimes(1);
     });
+
+    it('PaymentController.webhookNotification menggunakan SELECT FOR UPDATE pada koneksi ACID dan menerbitkan tepat 1 tiket untuk 1 tiket + 1 add-on', async () => {
+      const insertedTickets = [];
+      const conn = createMockConnection(async (sql, params) => {
+        if (sql.includes('FROM TRANSAKSI WHERE no_invoice = ? FOR UPDATE')) {
+          return [[{
+            no_invoice: 'INV-ACID-PAY-1',
+            status_transaksi: 'PENDING',
+            metode_pembayaran: 'QRIS',
+            total_bayar: 92000,
+            midtrans_order_id: 'INV-ACID-PAY-1',
+          }]];
+        }
+        if (sql.includes('FROM TIKET_ITEM ti')) {
+          return [[...insertedTickets]];
+        }
+        if (sql.includes('FROM TRANSAKSI_DETAIL')) {
+          return [[
+            { id_detail: 10, no_invoice: 'INV-ACID-PAY-1', id_tiket: 1, id_addon: null, kuantitas: 1, subtotal: 75000 },
+            { id_detail: 11, no_invoice: 'INV-ACID-PAY-1', id_tiket: null, id_addon: 2, kuantitas: 1, subtotal: 15000 },
+          ]];
+        }
+        if (sql.includes('INSERT INTO TIKET_ITEM')) {
+          insertedTickets.push({
+            kode_tiket: params[0],
+            id_detail: params[1],
+            qr_code_hash: params[2],
+            status_kehadiran: params[3],
+            waktu_checkin: params[4],
+          });
+          return [{ affectedRows: 1 }];
+        }
+        return [{ affectedRows: 1 }];
+      });
+      pool.getConnection.mockResolvedValueOnce(conn);
+
+      const ctrl = new PaymentController();
+      const res = await ctrl.webhookNotification('INV-ACID-PAY-1', 'PAID');
+
+      expect(res.success).toBe(true);
+      expect(res.status).toBe('PAID');
+      expect(res.tickets).toHaveLength(1);
+      expect(conn.beginTransaction).toHaveBeenCalledTimes(1);
+      expect(conn.execute).toHaveBeenCalledWith(
+        expect.stringContaining('FROM TRANSAKSI WHERE no_invoice = ? FOR UPDATE'),
+        ['INV-ACID-PAY-1']
+      );
+      expect(conn.commit).toHaveBeenCalledTimes(1);
+      expect(conn.release).toHaveBeenCalledTimes(1);
+    });
   });
 
-  describe('3. Batas Maksimal 4 Tiket per Kategori (SKPL 2.4 & 5.4)', () => {
-    it('validateTicketTierLimits menolak > 4 tiket per kategori termasuk split duplikat, tapi mengizinkan 4 per kategori & add-on > 4', () => {
+  describe('3. Batas Maksimal 4 Tiket per Transaksi lintas Kategori (SKPL 2.4 & 5.4)', () => {
+    it('validateTicketLimits menolak total > 4 tiket lintas kategori, mengizinkan total 4 serta add-on > 4', () => {
+      expect(MAX_TICKETS_PER_TRANSACTION).toBe(4);
       expect(MAX_TICKETS_PER_TIER).toBe(4);
+
+      // 2 Regular + 2 VIP = 4 total, plus add-on bebas
       expect(
-        validateTicketTierLimits([
-          { id: 1, type: 'ticket', qty: 4 },
-          { id: 2, type: 'ticket', qty: 4 },
+        validateTicketLimits([
+          { id: 1, type: 'ticket', qty: 2 },
+          { id: 2, type: 'ticket', qty: 2 },
           { id: 10, type: 'addon', qty: 10 },
         ]).valid
       ).toBe(true);
 
-      const singleExceed = validateTicketTierLimits([{ id: 1, type: 'ticket', qty: 5 }]);
-      expect(singleExceed.valid).toBe(false);
-      expect(singleExceed.message).toMatch(/Maksimal pembelian adalah 4 tiket/i);
+      // Aturan lama (4 per kategori = 8 total) kini ditolak
+      const crossTier = validateTicketLimits([
+        { id: 1, type: 'ticket', qty: 4 },
+        { id: 2, type: 'ticket', qty: 4 },
+      ]);
+      expect(crossTier.valid).toBe(false);
+      expect(crossTier.message).toMatch(/Maksimal pembelian adalah 4 tiket dalam satu transaksi/i);
 
-      const splitExceed = validateTicketTierLimits([
+      expect(validateTicketLimits([{ id: 1, type: 'ticket', qty: 5 }]).valid).toBe(false);
+      expect(
+        validateTicketLimits([
+          { id: 1, type: 'ticket', qty: 3 },
+          { id: 2, type: 'ticket', qty: 2 },
+        ]).valid
+      ).toBe(false);
+
+      const splitExceed = validateTicketLimits([
         { id: 1, type: 'ticket', qty: 3 },
         { id: 1, type: 'ticket', qty: 2 },
       ]);
       expect(splitExceed.valid).toBe(false);
+      expect(validateTicketLimits([{ id: 1, type: 'ticket', qty: 0 }]).valid).toBe(false);
+      // Alias kompatibilitas
+      expect(validateTicketTierLimits).toBe(validateTicketLimits);
     });
 
-    it('POST /api/checkout menolak pembelian > 4 tiket pada kategori yang sama dengan HTTP 400', async () => {
+    it('OrderController.addToCart menolak tiket ke-5 lintas kategori tetapi add-on tetap bebas', async () => {
+      const ticketModel = {
+        checkQuota: jest.fn().mockResolvedValue(true),
+        findById: jest.fn().mockResolvedValue({ id: 1, tier: 'Regular', harga: 75000 }),
+      };
+      const addonModel = {
+        checkStok: jest.fn().mockResolvedValue(true),
+        findById: jest.fn().mockResolvedValue({ id: 5, nama_item: 'Snack', harga: 15000 }),
+      };
+      const ctrl = new OrderController(ticketModel, addonModel);
+      expect(await ctrl.addToCart(1, 3)).toBe(true);
+      expect(await ctrl.addToCart(2, 2)).toBe(false);
+      expect(await ctrl.addToCart(2, 1)).toBe(true);
+      expect(await ctrl.addToCart(1, 1)).toBe(false);
+      expect(await ctrl.addAddon(5, 6)).toBe(true);
+    });
+
+    it('POST /api/checkout menolak total > 4 tiket lintas kategori dengan HTTP 400', async () => {
       const req = new Request('http://localhost/api/checkout', {
         method: 'POST',
         body: JSON.stringify({
@@ -220,7 +311,10 @@ describe('Transaksi ACID MySQL (KNF-02) & Batas Maksimal 4 Tiket (SKPL 2.4)', ()
             no_telp_pemesan: '08123456789',
             metode_pembayaran: 'QRIS',
           },
-          tickets: [{ id: 1, qty: 5 }],
+          tickets: [
+            { id: 1, qty: 3 },
+            { id: 2, qty: 2 },
+          ],
         }),
       });
 
@@ -228,16 +322,16 @@ describe('Transaksi ACID MySQL (KNF-02) & Batas Maksimal 4 Tiket (SKPL 2.4)', ()
       const json = await res.json();
       expect(res.status).toBe(400);
       expect(json.success).toBe(false);
-      expect(json.message).toMatch(/Maksimal pembelian adalah 4 tiket/i);
+      expect(json.message).toMatch(/Maksimal pembelian adalah 4 tiket dalam satu transaksi/i);
     });
 
-    it('POST /api/transactions menolak pembelian > 4 tiket pada kategori yang sama dengan HTTP 400', async () => {
+    it('POST /api/transactions menolak total > 4 tiket lintas kategori dengan HTTP 400', async () => {
       const req = new Request('http://localhost/api/transactions', {
         method: 'POST',
         body: JSON.stringify({
           items: [
             { id: 1, type: 'ticket', qty: 3 },
-            { id: 1, type: 'ticket', qty: 2 },
+            { id: 2, type: 'ticket', qty: 2 },
           ],
           metode_pembayaran: 'CASH',
           cashAmount: 500000,
@@ -248,7 +342,18 @@ describe('Transaksi ACID MySQL (KNF-02) & Batas Maksimal 4 Tiket (SKPL 2.4)', ()
       const json = await res.json();
       expect(res.status).toBe(400);
       expect(json.success).toBe(false);
-      expect(json.message).toMatch(/Maksimal pembelian adalah 4 tiket/i);
+      expect(json.message).toMatch(/Maksimal pembelian adalah 4 tiket dalam satu transaksi/i);
+    });
+
+    it('TransactionController.processPayment menolak total > 4 tiket meski item disuntik langsung', async () => {
+      const mockTicket = {
+        checkQuota: jest.fn().mockResolvedValue(true),
+        findById: jest.fn().mockResolvedValue({ id: 1, tier: 'Regular', harga: 75000 }),
+      };
+      const ctrl = new TransactionController(undefined, mockTicket);
+      expect(await ctrl.addItem(1, 2)).toBe(true);
+      expect(await ctrl.addItem(2, 3)).toBe(false);
+      expect(await ctrl.addItem(2, 2)).toBe(true);
     });
   });
 });

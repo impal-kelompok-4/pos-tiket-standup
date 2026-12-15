@@ -14,6 +14,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { validateTicketLimits } from '@/lib/orderLimits';
 
 function formatAngka(number) {
   return new Intl.NumberFormat('id-ID', {
@@ -247,6 +248,10 @@ export default function OrderCheckoutPage() {
     }
     if (tickets.length === 0 && addons.length === 0) {
       errors.cart = 'Belum ada tiket atau add-on yang dipilih.';
+    }
+    const limitCheck = validateTicketLimits(tickets);
+    if (!limitCheck.valid) {
+      errors.cart = limitCheck.message;
     }
     setFormErrors(errors);
     return Object.keys(errors).length === 0;

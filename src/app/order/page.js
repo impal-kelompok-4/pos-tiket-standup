@@ -4,7 +4,7 @@
  * REFERENSI      : Figma Web - Order (207:1611) & SKPL KF-03, KF-04
  * DESKRIPSI      : Langkah 1 dari 4 alur pemesanan tiket mandiri daring:
  *                  Ringkasan & pemilih acara aktif, kartu kategori tiket per
- *                  acara dengan stepper kuantitas (maks. 4 per kategori),
+ *                  acara dengan stepper kuantitas (maks. 4 tiket per transaksi lintas kategori),
  *                  ringkasan subtotal, dan navigasi ke langkah Add-on.
  * ============================================================================
  */
@@ -14,6 +14,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { MAX_TICKETS_PER_TRANSACTION } from '@/lib/orderLimits';
 
 function formatAngka(number) {
   return new Intl.NumberFormat('id-ID', {
@@ -214,8 +215,15 @@ export default function OrderPage() {
         return copy;
       }
 
-      const limit = Math.min(4, Number(maxAvailable) || 0);
+      const limit = Math.min(MAX_TICKETS_PER_TRANSACTION, Number(maxAvailable) || 0);
       if (next > limit) return prev;
+
+      // Batas total lintas kategori dalam satu transaksi
+      const totalOthers = Object.entries(prev).reduce(
+        (sum, [id, q]) => (String(id) === String(ticketId) ? sum : sum + (Number(q) || 0)),
+        0
+      );
+      if (totalOthers + next > MAX_TICKETS_PER_TRANSACTION) return prev;
 
       return {
         ...prev,
@@ -246,6 +254,8 @@ export default function OrderPage() {
 
     return { totalQty: qty, subtotal: sum, selectedList: list };
   }, [tickets, selectedTickets, selectedEvent?.id]);
+
+  const limitReached = totalQty >= MAX_TICKETS_PER_TRANSACTION;
 
   const handleContinue = () => {
     if (totalQty === 0) return;
@@ -344,6 +354,14 @@ export default function OrderPage() {
           {/* Pilih Tiket Section */}
           <section className="flex flex-col gap-3 w-full">
             <h2 className="text-base font-bold text-[#18181b]">Pilih Tiket</h2>
+            <p
+              role="status"
+              className={`text-xs ${limitReached ? 'text-[#92400e] font-medium' : 'text-[#52525c]'}`}
+            >
+              {limitReached
+                ? `Batas ${MAX_TICKETS_PER_TRANSACTION} tiket per transaksi tercapai (${totalQty}/${MAX_TICKETS_PER_TRANSACTION}).`
+                : `Maksimal ${MAX_TICKETS_PER_TRANSACTION} tiket per transaksi, semua kategori digabung (${totalQty}/${MAX_TICKETS_PER_TRANSACTION}).`}
+            </p>
 
             {/* Ticket Cards */}
             {loading ? (
@@ -378,7 +396,8 @@ export default function OrderPage() {
 
                   const qty = selectedTickets[t.id] || 0;
                   const isSelected = qty > 0;
-                  const isMax = qty >= 4 || qty >= sisaKuota;
+                  const isMax =
+                    qty >= sisaKuota || totalQty >= MAX_TICKETS_PER_TRANSACTION;
 
                   const statusLabel = isUnconfigured
                     ? 'Belum Tersedia'
@@ -395,7 +414,7 @@ export default function OrderPage() {
                     <div
                       key={t.id}
                       onClick={() => {
-                        if (!isUnavailable && qty === 0) {
+                        if (!isUnavailable && qty === 0 && !limitReached) {
                           handleUpdateQty(t.id, 1, sisaKuota);
                         }
                       }}
@@ -484,8 +503,9 @@ export default function OrderPage() {
                           ) : (
                             <button
                               type="button"
+                              disabled={limitReached}
                               onClick={() => handleUpdateQty(t.id, 1, sisaKuota)}
-                              className="px-3 py-1 bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] rounded-[6px] text-xs font-medium text-[#09090b] cursor-pointer"
+                              className="px-3 py-1 bg-[#ffdf20] hover:bg-[#facc15] border border-[#fdc700] rounded-[6px] text-xs font-medium text-[#09090b] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                             >
                               + Pilih
                             </button>

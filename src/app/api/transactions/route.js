@@ -20,7 +20,7 @@ import {
   isMidtransConfigured,
   parseMidtransExpiryToIso,
 } from '@/lib/midtrans';
-import { validateTicketTierLimits } from '@/lib/orderLimits';
+import { validateTicketLimits } from '@/lib/orderLimits';
 
 export async function GET(request) {
   const { searchParams } = new URL(request.url);
@@ -238,8 +238,8 @@ export async function POST(request) {
       );
     }
 
-    // Validasi batas maksimal 4 tiket per kategori dalam satu transaksi (SKPL 2.4 & 5.4)
-    const ticketLimitCheck = validateTicketTierLimits(items);
+    // Validasi batas maksimal 4 tiket total per transaksi lintas kategori (SKPL 2.4 & 5.4)
+    const ticketLimitCheck = validateTicketLimits(items);
     if (!ticketLimitCheck.valid) {
       return NextResponse.json(
         {
