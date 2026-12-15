@@ -27,6 +27,7 @@ import {
   mapMidtransStatus,
   getMidtransMode,
   getMidtransVaSimulatorUrl,
+  parseMidtransExpiryToIso,
 } from '@/lib/midtrans';
 import { PaymentController } from '@/controllers/PaymentController';
 import { Transaksi } from '@/models/Transaksi';
@@ -165,6 +166,12 @@ describe('Integrasi Midtrans Core API QRIS Dinamis (Sandbox)', () => {
       expect(mapMidtransStatus('expire')).toBe('EXPIRED');
       expect(mapMidtransStatus('cancel')).toBe('EXPIRED');
       expect(mapMidtransStatus('pending')).toBe('PENDING');
+    });
+
+    it('parseMidtransExpiryToIso mempertahankan waktu WIB (+07:00) untuk string maupun Date dari MySQL DATETIME', () => {
+      expect(parseMidtransExpiryToIso('2026-12-15 14:02:00')).toBe('2026-12-15T14:02:00+07:00');
+      const mysqlDatetimeAsDate = new Date(2026, 11, 15, 14, 2, 0);
+      expect(parseMidtransExpiryToIso(mysqlDatetimeAsDate)).toBe('2026-12-15T14:02:00+07:00');
     });
 
     it('getTransactionStatus dan cancelTransaction berkomunikasi dengan endpoint v2 Midtrans', async () => {

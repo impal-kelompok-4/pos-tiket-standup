@@ -66,7 +66,18 @@ function buildAuthHeader() {
 export function parseMidtransExpiryToIso(expiryTime) {
   if (!expiryTime) return null;
   if (expiryTime instanceof Date) {
-    return Number.isNaN(expiryTime.getTime()) ? null : expiryTime.toISOString();
+    if (Number.isNaN(expiryTime.getTime())) return null;
+    // Kolom MySQL DATETIME menyimpan waktu lokal WIB dari Midtrans tanpa offset;
+    // mysql2 membentuk Date memakai komponen wall-clock di TZ server (UTC di Vercel).
+    // Format ulang komponen wall-clock dengan offset eksplisit +07:00 agar tidak +7 jam.
+    const pad = (n) => String(n).padStart(2, '0');
+    const y = expiryTime.getFullYear();
+    const m = pad(expiryTime.getMonth() + 1);
+    const d = pad(expiryTime.getDate());
+    const hh = pad(expiryTime.getHours());
+    const mm = pad(expiryTime.getMinutes());
+    const ss = pad(expiryTime.getSeconds());
+    return `${y}-${m}-${d}T${hh}:${mm}:${ss}+07:00`;
   }
   const raw = String(expiryTime).trim();
   if (!raw) return null;
